@@ -1,0 +1,33 @@
+/**
+ * Future Cash guardian service entry (PURE ES5 — no async/await/Promise).
+ * Concatenated after guardian.js at build time (build.sh) into a self-contained service.js.
+ * Runs in the background whenever the node is up: audits (via the at-risk set the page writes),
+ * detects matured FutureCash, collects safe ones (if opted in), collects+sweeps at-risk ones.
+ */
+
+function init() {
+  ensureTables(function () {
+    ensureScriptRegistered(function () {
+      logMsg("info", "Future Cash guardian started", function () {
+        mcmd("block", function (b) {
+          var tip = b && b.response && parseInt(b.response.block, 10);
+          if (tip) reconcile(tip);   // startup kick — resume in-flight work promptly
+        });
+      });
+    });
+  });
+}
+
+MDS.init(function (msg) {
+  if (msg.event === "inited") {
+    init();
+  } else if (msg.event === "NEWBLOCK") {
+    var tip = parseInt(msg.data.txpow.header.block, 10);
+    if (tip) reconcile(tip);   // g_busy guards reentrancy
+  } else if (msg.event === "NEWBALANCE") {
+    cfgGet("last_tip", null, function (t) {
+      var tip = parseInt(t, 10);
+      if (tip) reconcile(tip);
+    });
+  }
+});

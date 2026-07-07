@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Future Cash</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hdr">
+    <div class="brand"><span class="mark">◇</span> Future&nbsp;Cash</div>
+    <div class="sub">lock payments to the future — key-reuse safe</div>
+  </header>
+
+  <div class="tabs">
+    <button id="tab-guardian" class="tab" onclick="setTab('guardian')">Guardian</button>
+    <button id="tab-lock" class="tab" onclick="setTab('lock')">Lock</button>
+    <button id="tab-activity" class="tab" onclick="setTab('activity')">Activity</button>
+  </div>
+
+  <!-- ===================== GUARDIAN ===================== -->
+  <section id="view-guardian" class="view">
+    <div id="auditStatus" class="audit-status"></div>
+
+    <div id="dashBody" class="dash"></div>
+
+    <details class="keys-details">
+      <summary>Key audit detail <button class="btn ghost sm" onclick="event.preventDefault();runAudit(true)">Re-audit</button></summary>
+      <div id="keyTable" class="keytable"></div>
+      <p class="fineprint">Only your PUBLIC keys are sent to the audit service (safe to share). A leaf key is safe to use once; signing it twice makes it publicly forgeable. "At risk" = a payout address whose key was reused, or whose on-chain signatures exceed this node's counter.</p>
+    </details>
+
+    <!-- At-risk chooser modal -->
+    <div id="chooser" class="modal hidden">
+      <div class="modalbox">
+        <h3>Rescue your at-risk stakes</h3>
+        <p class="dim">Your matured stakes will land on a reused (forgeable) address. Pick how to get them to safety.</p>
+        <button class="choice" onclick="chooseFlowA()">
+          <b>Quick sweep →</b> collect each matured stake and immediately move it to a safe wallet you provide. Best when the rest of your wallet is clean.
+        </button>
+        <button class="choice" onclick="chooseFlowB()">
+          <b>Full seed migration →</b> if your whole seed is compromised, migrate ALL funds to a clean node (backup → restore → sweep → restore) via AnyPhraseRecovery.
+        </button>
+        <button class="btn ghost" onclick="closeChooser()">Cancel</button>
+      </div>
+    </div>
+
+    <!-- Flow A: safe address -->
+    <div id="flowA" class="panel hidden">
+      <h3>Quick sweep to a safe wallet</h3>
+      <p class="dim">Enter a fresh <b>external</b> address (a different node/seed with unused keys). Not one of this node's own addresses.</p>
+      <input id="safeInput" class="field" placeholder="Mx… safe destination" spellcheck="false">
+      <div id="flowAmsg" class="inline-msg"></div>
+      <p class="fineprint">Each rescue signs once with the exposed key to move the coin — acceptable because the key is already forgeable and speed is the protection. The guardian verifies every coin reaches your safe address and alarms if one is taken.</p>
+      <button class="btn danger" onclick="saveSafeAndEnable()">Turn on rescue</button>
+    </div>
+
+    <!-- Flow B: hand-off -->
+    <div id="flowB" class="panel hidden">
+      <h3>Full seed migration</h3>
+      <p class="dim">If many of your addresses are reused, your seed itself is compromised — rescuing only the FutureCash coins isn't enough. Migrate everything to a clean node with <b>AnyPhraseRecovery</b>:</p>
+      <ol class="steps">
+        <li>Back up this (fresh) node.</li>
+        <li>Restore your old compromised seed onto it.</li>
+        <li>Sweep <b>all</b> funds to a clean address.</li>
+        <li>Restore the backup — you're back on a clean wallet.</li>
+      </ol>
+      <a class="btn" href="https://eurobuddha.com/pandadapps.json" target="_blank" rel="noopener">Get AnyPhraseRecovery</a>
+      <p class="fineprint">Open the AnyPhraseRecovery MiniDapp from your MiniHub (install it from the store if you don't have it).</p>
+    </div>
+  </section>
+
+  <!-- ===================== LOCK ===================== -->
+  <section id="view-lock" class="view hidden">
+    <div class="panel">
+      <h3>Lock a payment to the future</h3>
+      <label class="lbl">Amount (MINIMA)</label>
+      <input id="lockAmount" class="field" type="number" step="0.0001" min="0" placeholder="0.00">
+      <label class="lbl">Lock for (blocks · ~50s each)</label>
+      <input id="lockBlocks" class="field" type="number" min="1" placeholder="e.g. 1440 ≈ 20h" oninput="updateLockPreview()">
+      <div id="lockPreview" class="preview"></div>
+      <label class="lbl">Pays out to</label>
+      <select id="lockTo" class="field" onchange="toggleRecipient()">
+        <option value="me">Me (lock my own coins)</option>
+        <option value="someone">Someone else</option>
+      </select>
+      <div id="recipientRow" class="hidden">
+        <input id="lockRecipient" class="field" placeholder="Mx… recipient address" spellcheck="false">
+      </div>
+      <div id="lockMsg" class="inline-msg"></div>
+      <button class="btn ok" onclick="doLock()">Lock it</button>
+      <p class="fineprint">Anyone can trigger the collect at maturity, but the coins can ONLY go to the payout address (enforced on-chain). The Guardian tab collects your matured locks safely — or rescues them if the payout address is reused.</p>
+    </div>
+  </section>
+
+  <!-- ===================== ACTIVITY ===================== -->
+  <section id="view-activity" class="view hidden">
+    <div class="panel">
+      <h3>Activity</h3>
+      <div id="logBox" class="log"></div>
+      <button class="btn ghost sm" onclick="doReset()">Reset history</button>
+    </div>
+  </section>
+
+  <div class="footer">eurobuddha · Minima · Future Cash v3.0.0</div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script src="mds.js"></script>
+<script src="guardian.js"></script>
+<script src="ui.js"></script>
+</body>
+</html>
