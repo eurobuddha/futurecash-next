@@ -115,7 +115,7 @@ function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full) {
   setAtRiskAddrs(atRiskAddrs, function () {
     cfgSet("audit_ok", full ? "1" : "0", function () {
       cfgSet("audit_at", "" + Date.now(), function () {
-        cfgSet("audit_archive_tip", "" + (archiveTip || 0), function () { renderAudit(); refresh(); });
+        cfgSet("audit_archive_tip", "" + (archiveTip || 0), function () { renderAudit(); renderHarden(); refresh(); });
       });
     });
   });
@@ -151,6 +151,62 @@ function renderAudit() {
     h += '</table>';
     box.innerHTML = h;
   }
+}
+
+/* ---------- Harden: retire reused addresses ---------- */
+function renderHarden() {
+  var panel = $("hardenPanel"); if (!panel) return;
+  if (!LAST_AUDIT || !LAST_AUDIT.anyRisk || typeof listReusedDefaults !== "function") { panel.classList.add("hidden"); return; }
+  listReusedDefaults(function (list) {
+    if (!list.length) { panel.classList.add("hidden"); return; }
+    var actives = list.filter(function (x) { return x.isDefault; });
+    var retired = list.filter(function (x) { return !x.isDefault; });
+    panel.classList.remove("hidden");
+    var h = '<h3>Harden — retire reused addresses</h3>';
+    h += '<p class="dim">These reused (forgeable) addresses of yours are still in the node\'s change rotation, so fresh change keeps landing on them. Retiring one drops it from that rotation for good — kept watch-only, moves no funds.</p>';
+    var readyCount = 0;
+    actives.forEach(function (x) {
+      var empty = (x.coins === 0);
+      if (empty) readyCount++;
+      h += '<div class="retire-row"><div class="retire-a"><div class="mono">' + esc(shortA(x.mx || x.addr)) + '</div>'
+        + (empty ? '<div class="dim2">empty · ready to retire</div>' : '<div class="warn-text">holds ' + x.coins + ' coin(s) — sweep to safety first</div>')
+        + '</div>'
+        + (empty ? '<button class="btn danger sm" onclick="retireOne(\'' + esc(x.addr) + '\')">Retire</button>' : '<span class="pill warn">sweep first</span>')
+        + '</div>';
+    });
+    if (!actives.length) h += '<div class="inline-msg ok">All your reused addresses are already retired from the change rotation. ✓</div>';
+    if (retired.length) h += '<div class="dim2" style="margin-top:8px">✓ ' + retired.length + ' already retired (no longer a change address).</div>';
+    if (readyCount > 1) h += '<button class="btn danger" style="margin-top:12px" onclick="retireAll()">Retire all ' + readyCount + ' empty</button>';
+    h += '<p class="fineprint">Retiring survives node restarts but NOT a full reinstall-from-seed (these addresses derive from your seed and would return as defaults) — re-run this after any reseed. Tip: restart your node afterwards to top the change pool back up with fresh addresses.</p>';
+    panel.innerHTML = h;
+  });
+}
+function retireOne(addr) {
+  if (!confirm("Retire this reused address? It will be dropped from your node's change rotation and kept watch-only. No funds move.")) return;
+  retireAddress(addr, function (r) {
+    if (r.ok) toast("Address retired — change will never land there again.");
+    else toast(r.error, true);
+    renderHarden();
+  });
+}
+function retireAll() {
+  if (!confirm("Retire ALL empty reused addresses from the change rotation? No funds move.")) return;
+  listReusedDefaults(function (list) {
+    var todo = list.filter(function (x) { return x.isDefault && x.coins === 0; });
+    var i = 0, done = 0, failed = 0;
+    (function nextOne() {
+      if (i >= todo.length) { toast("Retired " + done + " address(es)" + (failed ? " · " + failed + " skipped" : "") + "."); renderHarden(); return; }
+      var a = todo[i]; i++;
+      retireAddress(a.addr, function (r) {
+        if (r && r.ok) { done++; nextOne(); return; }
+        failed++;
+        // Stop the batch on a blocking condition (READ mode, pool floor) so we don't queue a pile of
+        // pending actions or repeat a guaranteed failure; surface why.
+        if (r && r.error && /READ mode|Pending|Keep at least|pool/i.test(r.error)) { toast(r.error, true); renderHarden(); return; }
+        nextOne();
+      });
+    })();
+  });
 }
 
 /* ---------- Dashboard ---------- */

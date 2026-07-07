@@ -32,6 +32,9 @@ var RETRY_BLOCKS        = 8;   // a *_POSTED coin still unspent this long => re-
 var MAX_ATTEMPTS        = 5;   // after this many failed posts, raise a one-time alarm (never give up)
 var VERIFY_GRACE        = 3;   // after the collected coin is spent, blocks to keep looking for OUR output at safe
 var VERIFY_MAX          = 30;  // if the safe lookup stays unreliable this long, record swept-but-unverified
+var MIN_DEFAULTS_KEEP   = 8;   // never retire so many default addresses that the node's change pool
+                               // (Wallet.getDefaultAddress = a random pick) could hit zero and throw,
+                               // breaking every change-making txn. Restart refills the pool to 64.
 var AUDIT_FRESH_MS      = 30 * 60000; // a SAFE bare-collect requires a successful audit no older than this.
                                // Older/failed/never-run => the payout can't be TRUSTED safe, so we never
                                // bare-collect onto it; if rescue is configured we sweep it (fail-safe), else wait.
@@ -678,6 +681,102 @@ function createFutureCash(amount, tokenid, blocks, payoutHex, cb) {
         if (r && r.pending) { cb({ ok: false, error: "Pending — approve in your node's Pending Actions (READ mode)." }); return; }
         if (r && r.status) { logMsg("info", "Locked " + amount + " " + tokLabel(tok) + " until block " + matBlock, function () { cb({ ok: true, matBlock: matBlock }); }); }
         else { cb({ ok: false, error: (r && r.error) || "Send failed." }); }
+      });
+    });
+  });
+}
+
+/* ----- Retire reused addresses -----
+ * Minima routes ALL automatic change through Wallet.getDefaultAddress() = a random pick from the
+ * node's default addresses (defaultaddress<>0). There is no "avoid" flag and `send` has no change:
+ * param, so change keeps landing on reused (forgeable) addresses. We can't heal a reused address in
+ * place (the leaf is already exposed), but we CAN stop the node ever funding it again: `newscript`
+ * with the address's own script removes the default row and re-adds it as a NON-default, watch-only
+ * script (defaultaddress=0, track=1). getDefaultAddress (DB-backed) then never selects it, while the
+ * coin stays visible (and the private key stays in the keys table, so a straggler is still
+ * sweepable). Moves NO funds. NOTE: survives restarts (DB) but NOT a full reseed-from-seed
+ * (derivation is deterministic — the defaults regenerate), so re-run this after any reinstall. */
+
+// Read one scripts row for an address (response is a single object when queried by address).
+function scriptRowFor(addr, cb) {
+  mcmd("scripts address:" + addr, function (r) {
+    var resp = r && r.response;
+    var s = (resp && !isArr(resp)) ? resp : (isArr(resp) && resp.length ? resp[0] : null);
+    cb((s && s.script) ? s : null);
+  });
+}
+
+// List the node's OWN reused addresses (from the audit's atrisk_addrs), deduped, each with whether
+// it's still an active default (needs retiring) and its current unspent balance. cb([{addr,mx,isDefault,balance,script}]).
+function listReusedDefaults(cb) {
+  cfgGet("atrisk_addrs", "[]", function (raw) {
+    var arr = []; try { arr = JSON.parse(raw); } catch (e) { arr = []; }
+    if (!isArr(arr)) arr = [];
+    var out = [], seen = {};
+    eachSeries(arr, function (a, idx, next) {
+      scriptRowFor(a, function (s) {
+        if (!s || !s.address) { next(); return; }
+        var key = String(s.address).toLowerCase();
+        if (seen[key]) { next(); return; }         // dedupe hex+Mx forms of the same address
+        seen[key] = true;
+        // Only our own addresses (has a publickey / SIGNEDBY script). Others (someone else's reused
+        // payout we happen to track) are not ours to retire.
+        var mine = s.publickey && s.publickey !== "0x00" || (s.script && /SIGNEDBY/i.test(s.script));
+        if (!mine) { next(); return; }
+        mcmd("coins address:" + s.address, function (cr) {
+          var coins = (cr && isArr(cr.response)) ? cr.response : [];
+          var bal = 0;
+          for (var i = 0; i < coins.length; i++) { var c = coins[i]; if (c && c.spent !== true && isMinima(c.tokenid)) bal += Number(c.amount) || 0; }
+          var anyCoin = 0; for (var j = 0; j < coins.length; j++) { if (coins[j] && coins[j].spent !== true) anyCoin++; }
+          out.push({ addr: s.address, mx: s.miniaddress || "", isDefault: (s.default === true), balance: bal, coins: anyCoin, script: s.script });
+          next();
+        });
+      });
+    }, function () { cb(out); });
+  });
+}
+
+// Count the node's live default change addresses (defaultaddress<>0). cb(n) or cb(-1) if unknown.
+function countDefaults(cb) {
+  mcmd("scripts", function (r) {
+    if (!r || r.status !== true || !isArr(r.response)) { cb(-1); return; }
+    var n = 0, arr = r.response;
+    for (var i = 0; i < arr.length; i++) { if (arr[i] && arr[i].default === true) n++; }
+    cb(n);
+  });
+}
+
+// Retire ONE reused default address: confirm it's an active default, refuse while it still holds
+// coins (sweep first), refuse if it would starve the change pool, flip it to watch-only non-default
+// via newscript, then verify against the node. cb({ok}|{ok:false,error}).
+function retireAddress(addr, cb) {
+  scriptRowFor(addr, function (s) {
+    if (!s) { cb({ ok: false, error: "Address not found on this node." }); return; }
+    if (s.default !== true) { cb({ ok: false, error: "Not an active default change address (already retired, or not one of your defaults)." }); return; }
+    var script = s.script;
+    if (!/SIGNEDBY/i.test(script) || /"/.test(script)) { cb({ ok: false, error: "Unexpected script for a default address — not retiring." }); return; }
+    var addrHex = s.address;
+    mcmd("coins address:" + addrHex, function (cr) {
+      // Fail SAFE: if the coins query didn't return cleanly, do NOT retire — a still-funded address
+      // must be swept first, and a bad/empty response must never be read as "empty".
+      if (!cr || cr.status !== true || !isArr(cr.response)) { cb({ ok: false, error: "Couldn't check this address's coins right now — try again in a moment." }); return; }
+      var coins = cr.response, unspent = 0;
+      for (var i = 0; i < coins.length; i++) { if (coins[i] && coins[i].spent !== true) unspent++; }
+      if (unspent > 0) { cb({ ok: false, error: "This address still holds " + unspent + " coin(s). Sweep them to safety first (they're on an exposed key), then retire it." }); return; }
+      // Pool-floor guard: never drop the change pool to where getDefaultAddress() has nothing to pick.
+      countDefaults(function (nDef) {
+        if (nDef < 0) { cb({ ok: false, error: "Couldn't check your change-address pool — try again." }); return; }
+        if (nDef <= MIN_DEFAULTS_KEEP) { cb({ ok: false, error: "Keep at least " + MIN_DEFAULTS_KEEP + " change addresses. Restart your node to generate fresh clean ones, then retire more." }); return; }
+        // Flip to watch-only non-default. newscript removes the existing (default) row then re-adds
+        // the same script with defaultaddress=0, track=true.
+        mcmd('newscript trackall:true script:"' + script + '"', function (nr) {
+          if (nr && nr.pending) { cb({ ok: false, error: "Pending — this dapp is in READ mode. Grant WRITE in MiniHub, then retry." }); return; }
+          if (!nr || !nr.status) { cb({ ok: false, error: (nr && nr.error) || "Retire command failed." }); return; }
+          scriptRowFor(addrHex, function (v) {
+            if (v && v.default === true) { cb({ ok: false, error: "Retire didn't take effect — the address is still a default." }); return; }
+            logMsg("info", "Retired reused default " + short(addrHex) + " — off the change rotation, kept watch-only", function () { cb({ ok: true }); });
+          });
+        });
       });
     });
   });

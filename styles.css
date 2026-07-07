@@ -77,6 +77,12 @@ select.field{appearance:none}
 .choice b{color:var(--accent)}
 .steps{margin:6px 0 14px 18px;font-size:13.5px;line-height:1.9;color:var(--text)}
 
+/* harden / retire rows */
+.warn-text{color:var(--warn);font-size:12px}
+.retire-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 0;border-bottom:1px solid var(--surface2)}
+.retire-a{min-width:0}
+.retire-a .mono{font-size:12.5px;overflow:hidden;text-overflow:ellipsis}
+
 /* key table */
 .keys-details{margin-top:16px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:6px 14px}
 .keys-details summary{cursor:pointer;font-size:13px;color:var(--dim);padding:8px 0;display:flex;align-items:center;justify-content:space-between}
