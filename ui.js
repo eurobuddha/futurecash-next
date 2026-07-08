@@ -13,8 +13,14 @@ var TIP = 0;
 
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+function escJs(s) { return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'"); }
 function shortA(s) { s = String(s || ""); return s.length > 18 ? s.slice(0, 10) + "…" + s.slice(-6) : s; }
 function fmtAmt(a) { var n = Number(a); if (isNaN(n)) return String(a); return (n === Math.floor(n)) ? String(n) : n.toFixed(4).replace(/0+$/, "").replace(/\.$/, ""); }
+function maturesInText(block, tip) {
+  var blocks = Math.max(0, (block || 0) - (tip || 0)), mins = Math.round(blocks * 50 / 60);
+  var when = mins < 90 ? mins + " min" : mins < 1440 ? Math.round(mins / 60) + " h" : Math.round(mins / 1440) + " days";
+  return "in ~" + when + " (block " + block + ")";
+}
 
 var LAST_AUDIT_MS = 0;
 var AUDIT_MIN_GAP = 90000;   // re-audit at most this often on NEWBLOCK (keeps the at-risk set fresh so
@@ -22,8 +28,8 @@ var AUDIT_MIN_GAP = 90000;   // re-audit at most this often on NEWBLOCK (keeps t
 
 MDS.init(function (msg) {
   if (msg.event === "inited") { boot(); }
-  else if (msg.event === "NEWBLOCK") { TIP = parseInt(msg.data.txpow.header.block, 10) || TIP; refresh(); runAudit(false); }
-  else if (msg.event === "NEWBALANCE") { refresh(); }
+  else if (msg.event === "NEWBLOCK") { try { TIP = parseInt(msg.data.txpow.header.block, 10) || TIP; } catch (e) {} refresh(); runAudit(false); if (typeof renderStakes === "function") renderStakes(false); }
+  else if (msg.event === "NEWBALANCE") { refresh(); if (typeof renderStakes === "function") renderStakes(false); }
 });
 
 function boot() {
@@ -32,7 +38,35 @@ function boot() {
   setTab("guardian");
   refresh();
   runAudit(true);           // audit on launch, as the user asked
+  renderRecover();          // surface any coins stuck on retired addresses
+  var lw = $("lockWhen"); if (lw) lw.min = toLocalInput(new Date());
+  updateLockPreview();
   setInterval(refresh, 8000);
+  setInterval(renderRecover, 30000);
+}
+
+/* ---------- Recover coins stuck on retired addresses ---------- */
+function renderRecover() {
+  var el = $("recoverBanner"); if (!el || typeof listRetiredWithCoins !== "function") return;
+  listRetiredWithCoins(function (list) {
+    var total = 0; (list || []).forEach(function (x) { total += x.coins; });
+    if (!total) { el.className = "hidden"; el.innerHTML = ""; return; }
+    el.className = "recover-banner";
+    var addrs = (list || []).map(function (x) { return esc(shortA(x.addr)) + " · " + x.coins + " coin" + (x.coins === 1 ? "" : "s"); }).join("<br>");
+    el.innerHTML = '<div class="rb-t">⚠ ' + total + ' coin' + (total === 1 ? "" : "s") + ' stuck on retired addresses</div>'
+      + '<div class="rb-d">Retiring nulled those addresses’ keys, so normal sends can’t spend them (this also blocks other apps from sending). Recover moves them to your clean address using each address’s real key.</div>'
+      + '<pre class="rb-addrs">' + addrs + '</pre>'
+      + '<button class="btn danger" style="margin-top:10px" onclick="doRecover()">Recover ' + total + ' coin' + (total === 1 ? "" : "s") + '</button>';
+  });
+}
+function doRecover() {
+  if (!confirm("Recover all coins stuck on retired addresses to your clean same-node address?\n\nSigns with each address's real key. No coins leave your node.")) return;
+  toast("Recovering stuck coins…");
+  recoverRetiredCoins(function (r) {
+    if (r && r.ok) toast("Recovered " + (r.recovered || 0) + " coin(s) from " + (r.addresses || 0) + " address(es) to your clean address.");
+    else toast((r && r.error) || "Recovery failed", true);
+    renderRecover(); refresh();
+  });
 }
 
 /* ---------- Tabs ---------- */
@@ -44,6 +78,7 @@ function setTab(t) {
     var b = $("tab-" + tabs[i]); if (b) b.classList.toggle("active", on);
   }
   if (t === "activity") refresh();
+  if (t === "lock") { renderStakes(true); refreshPayoutInfo(); updateLockPreview(); }
 }
 
 /* ---------- Audit (page-side; writes at-risk set + freshness for the service) ----------
@@ -169,9 +204,9 @@ function renderHarden() {
       var empty = (x.coins === 0);
       if (empty) readyCount++;
       h += '<div class="retire-row"><div class="retire-a"><div class="mono">' + esc(shortA(x.mx || x.addr)) + '</div>'
-        + (empty ? '<div class="dim2">empty · ready to retire</div>' : '<div class="warn-text">holds ' + x.coins + ' coin(s) — sweep to safety first</div>')
+        + (empty ? '<div class="dim2">empty · ready to retire</div>' : '<div class="warn-text">holds ' + x.coins + ' coin(s) — sweep them off first</div>')
         + '</div>'
-        + (empty ? '<button class="btn danger sm" onclick="retireOne(\'' + esc(x.addr) + '\')">Retire</button>' : '<span class="pill warn">sweep first</span>')
+        + (empty ? '<button class="btn danger sm" onclick="retireOne(\'' + escJs(x.addr) + '\')">Retire</button>' : '<button class="btn ok sm" onclick="sweepAddr(\'' + escJs(x.addr) + '\')">Sweep</button>')
         + '</div>';
     });
     if (!actives.length) h += '<div class="inline-msg ok">All your reused addresses are already retired from the change rotation. ✓</div>';
@@ -184,8 +219,17 @@ function renderHarden() {
 function retireOne(addr) {
   if (!confirm("Retire this reused address? It will be dropped from your node's change rotation and kept watch-only. No funds move.")) return;
   retireAddress(addr, function (r) {
-    if (r.ok) toast("Address retired — change will never land there again.");
-    else toast(r.error, true);
+    if (r && r.ok) toast("Address retired — change will never land there again.");
+    else toast((r && r.error) || "Retire failed", true);
+    renderHarden();
+  });
+}
+function sweepAddr(addr) {
+  if (!confirm("Sweep every coin off this reused address to a fresh clean address on THIS node?\n\nIt signs once with the exposed key to move them — recommended, since the address is already forgeable. No coins leave your node.")) return;
+  toast("Sweeping to a clean address…");
+  sweepAddressToClean(addr, function (r) {
+    if (r && r.ok) toast("Swept " + (r.swept || 0) + " coin(s) → clean " + shortA(r.dest || "") + ". You can retire it now.");
+    else toast((r && r.error) || "Sweep failed", true);
     renderHarden();
   });
 }
@@ -212,7 +256,16 @@ function retireAll() {
 /* ---------- Dashboard ---------- */
 function refresh() {
   if (typeof getSnapshot !== "function") return;
-  getSnapshot(function (s) { renderDash(s); renderLog(s); });
+  getSnapshot(function (s) { updateModeBanner(s); renderDash(s); renderLog(s); });
+}
+// A guardian stuck in READ mode silently can't collect or sweep — surface it loudly, above the tabs,
+// on every tab. Minima won't let a dapp self-elevate; only the user can grant WRITE in MiniHub.
+function updateModeBanner(s) {
+  var mb = $("modeBanner"); if (!mb) return;
+  if (s && s.mode === "READ") {
+    mb.className = "mode-banner";
+    mb.innerHTML = '⚠ <b>READ mode — your funds are NOT protected.</b> The guardian can\'t collect or sweep matured stakes. Open <b>MiniHub → Future Cash</b> and switch it to <b>WRITE</b> to turn protection on.';
+  } else { mb.className = "mode-banner hidden"; mb.innerHTML = ""; }
 }
 
 function renderDash(s) {
@@ -223,14 +276,15 @@ function renderDash(s) {
   var locked = (c.vaultLocked) ? '<span class="pill warn">🔒 vault locked — unlock to sweep</span>' : '';
   var audited = s.auditAt ? ("audited " + timeAgo(s.auditAt)) : "not audited yet";
 
-  var auditClean = !!(LAST_AUDIT && LAST_AUDIT.full && !LAST_AUDIT.anyRisk);
+  // A COMPLETE audit (both APIs) is enough to offer safe-collect — safety is decided PER COIN
+  // (at_risk=0), so a coin paying to a clean address is collectable even if OTHER addresses are
+  // reused. The engine still gates the actual collect on audit freshness.
+  var auditUsable = !!(LAST_AUDIT && LAST_AUDIT.full);
   var html = '';
-  // Safe ready card. Bare-collect is only offered on a fresh, complete, clean audit — otherwise the
-  // service won't act on it (auditFresh gate), so we must not present a button that does nothing.
   var safeAction = '';
   if (safeN) {
     if (s.autoCollectSafe) safeAction = '<span class="pill ok">auto-collecting</span> <button class="btn ghost" onclick="toggleSafe(false)">Stop</button>';
-    else if (auditClean) safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Collect ' + fmtAmt(safeA) + ' MINIMA safely</button>';
+    else if (auditUsable) safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Collect ' + fmtAmt(safeA) + ' MINIMA safely</button>';
     else safeAction = '<span class="pill warn">run a full audit to enable safe collect</span>';
   }
   html += card("safe", "Ready to collect — SAFE",
@@ -238,15 +292,24 @@ function renderDash(s) {
     safeAction);
 
   // At-risk ready card
-  var riskDetail = riskN
-    ? (fmtAmt(riskA) + " MINIMA in " + riskN + " matured stake" + (riskN === 1 ? "" : "s") + " paying out to REUSED (forgeable) addresses. Rescue them to a safe wallet before they can be taken.")
-    : (LAST_AUDIT && LAST_AUDIT.anyRisk ? "No matured at-risk stakes yet — the guardian will act the moment one matures." : "No at-risk stakes detected.");
+  var pendRiskN = c.pendRiskN || 0, pendRiskA = c.pendRiskA || 0, pendSoonest = c.pendRiskSoonest || 0, curTip = c.lastTip || TIP;
+  var riskDetail;
+  if (riskN) {
+    riskDetail = fmtAmt(riskA) + " MINIMA in " + riskN + " matured stake" + (riskN === 1 ? "" : "s") + " paying out to REUSED (forgeable) addresses — rescuing to safety now.";
+  } else if (pendRiskN) {
+    riskDetail = fmtAmt(pendRiskA) + " MINIMA in " + pendRiskN + " at-risk stake" + (pendRiskN === 1 ? "" : "s") + " maturing (soonest " + maturesInText(pendSoonest, curTip) + "). The guardian collects + sweeps each the moment it matures.";
+  } else {
+    riskDetail = (LAST_AUDIT && LAST_AUDIT.anyRisk) ? "No at-risk stakes right now — the guardian is watching and acts the moment one matures." : "No at-risk stakes detected.";
+  }
   var riskAction = '';
   if (riskN || (LAST_AUDIT && LAST_AUDIT.anyRisk)) {
+    var destTxt = s.safe ? (esc(shortA(s.safe)) + (s.safeMode === "samenode" ? " · this node" : " · external")) : "not set";
     if (s.rescueEnabled) {
-      riskAction = '<span class="pill ok">rescue ON → safe ' + esc(shortA(s.safe)) + '</span> <button class="btn ghost" onclick="disableRescue()">Stop</button>';
+      riskAction = '<div class="dest-row">rescue ON → <b>' + destTxt + '</b></div>'
+        + '<button class="btn ghost sm" onclick="chooseFlowA()">Change destination</button> <button class="btn ghost sm" onclick="disableRescue()">Stop</button>';
     } else {
-      riskAction = '<button class="btn danger" onclick="openChooser()">Rescue at-risk stakes…</button>';
+      riskAction = (s.safe ? '<div class="dest-row">destination: <b>' + destTxt + '</b></div>' : '')
+        + '<button class="btn danger" onclick="chooseFlowA()">' + (s.safe ? 'Change / turn on rescue…' : 'Set up rescue…') + '</button>';
     }
   }
   html += card(riskN ? "risk" : "", "At-risk stakes", riskDetail, riskAction);
@@ -254,11 +317,11 @@ function renderDash(s) {
   // Status line
   var moving = (c.collecting || 0) + (c.sweeping || 0);
   var statusBits = [];
-  if (c.watching) statusBits.push(c.watching + " watching");
-  if (moving) statusBits.push(moving + " in flight");
-  if (c.swept) statusBits.push(c.swept + " secured");
+  if (c.watching) statusBits.push(c.watching + " stake" + (c.watching === 1 ? "" : "s") + " watched");
+  if (moving) statusBits.push(moving + " collecting/sweeping (confirming on-chain)");
+  if (c.swept) statusBits.push(c.swept + " secured to safe");
   if (c.collectedSafe) statusBits.push(c.collectedSafe + " collected");
-  if (c.taken) statusBits.push('<span class="danger-text">' + c.taken + " TAKEN — check now</span>");
+  if (c.taken) statusBits.push('<span class="danger-text">' + c.taken + " need checking</span>");
   html += '<div class="statusline">' + (statusBits.join(" · ") || "idle") + '<br><span class="dim">' + esc(audited) + (s.lastTip ? " · block " + s.lastTip : "") + " " + mode + " " + locked + '</span></div>';
 
   body.innerHTML = html;
@@ -285,6 +348,7 @@ function chooseFlowA() {
   closeChooser();
   $("flowA").classList.remove("hidden");
   $("flowB").classList.add("hidden");
+  var el = $("flowA"); if (el && el.scrollIntoView) { try { el.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { el.scrollIntoView(); } }
 }
 function chooseFlowB() {
   closeChooser();
@@ -295,69 +359,232 @@ function saveSafeAndEnable() {
   var addr = $("safeInput").value.trim();
   var msg = $("flowAmsg");
   setSafeAddress(addr, function (r) {
-    if (!r.ok) { msg.className = "inline-msg err"; msg.textContent = r.error; return; }
+    if (!r || !r.ok) { msg.className = "inline-msg err"; msg.textContent = (r && r.error) || "Invalid address."; return; }
     setRescueEnabled(true, function (r2) {
-      if (!r2.ok) { msg.className = "inline-msg err"; msg.textContent = r2.error; return; }
-      msg.className = "inline-msg ok"; msg.textContent = "Rescue is ON. The guardian will collect + sweep every at-risk stake to your safe wallet.";
+      if (!r2 || !r2.ok) { msg.className = "inline-msg err"; msg.textContent = (r2 && r2.error) || "Couldn't enable rescue."; return; }
+      msg.className = "inline-msg ok"; msg.textContent = "Rescue is ON → external wallet. Collected at-risk stakes will be swept there.";
+      $("flowA").classList.add("hidden");
+      refresh();
+    });
+  });
+}
+function useSameNodeSafe() {
+  var msg = $("flowAmsg");
+  msg.className = "inline-msg"; msg.textContent = "Minting a fresh clean address…";
+  setSafeSameNode(function (r) {
+    if (!r || !r.ok) { msg.className = "inline-msg err"; msg.textContent = (r && r.error) || "Couldn't set up a same-node address."; return; }
+    setRescueEnabled(true, function (r2) {
+      if (!r2 || !r2.ok) { msg.className = "inline-msg err"; msg.textContent = (r2 && r2.error) || "Couldn't enable rescue."; return; }
+      msg.className = "inline-msg ok"; msg.textContent = "Rescue ON → fresh clean address on this node (" + shortA(r.address) + "). At-risk stakes will be collected + swept there.";
       $("flowA").classList.add("hidden");
       refresh();
     });
   });
 }
 
-/* ---------- Lock (create FutureCash) ---------- */
+/* ---------- Lock (create FutureCash) — date/time picker ---------- */
+var BLOCK_MS = 50000;   // ~50s/block, the estimate used to convert a chosen time → target block
+function nowMsUI() { return Date.now(); }
+function toLocalInput(d) { function p(n) { return (n < 10 ? "0" : "") + n; } return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + "T" + p(d.getHours()) + ":" + p(d.getMinutes()); }
+function parseWhen() { var el = $("lockWhen"); if (!el || !el.value) return 0; var ms = new Date(el.value).getTime(); return isNaN(ms) ? 0 : ms; }
+function whenToBlocks(ms) { if (!ms || ms <= nowMsUI()) return 0; return Math.max(1, Math.round((ms - nowMsUI()) / BLOCK_MS)); }
+function humanDur(ms) { var d = ms - nowMsUI(); if (d < 0) d = 0; var mins = Math.round(d / 60000); if (mins < 90) return mins + " min"; var hrs = Math.round(mins / 60); if (hrs < 48) return hrs + " h"; return Math.round(hrs / 24) + " days"; }
+function fmtWhen(ms, full) {
+  try { return new Date(ms).toLocaleString([], full ? { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }); }
+  catch (e) { return new Date(ms).toString(); }
+}
+function setLockPreset(mins) {
+  var el = $("lockWhen"); if (el) el.value = toLocalInput(new Date(nowMsUI() + mins * 60000));
+  updateLockPreview();
+}
+var LOCK_MODE = "date";
+function setLockMode(mode) {
+  LOCK_MODE = mode; var isDate = mode === "date";
+  $("lockModeDate").classList.toggle("active", isDate);
+  $("lockModeBlocks").classList.toggle("active", !isDate);
+  $("lockPaneDate").classList.toggle("hidden", !isDate);
+  $("lockPaneBlocks").classList.toggle("hidden", isDate);
+  updateLockPreview();
+}
+function currentLockBlocks() {
+  if (LOCK_MODE === "blocks") { var n = parseInt(($("lockBlocks").value || "").trim(), 10); return n > 0 ? n : 0; }
+  var ms = parseWhen(); if (!ms || ms <= nowMsUI()) return 0; return whenToBlocks(ms);
+}
 function updateLockPreview() {
-  var blocks = parseInt($("lockBlocks").value, 10) || 0;
-  var mins = Math.round(blocks * 50 / 60);
-  var when = mins < 90 ? (mins + " min") : (mins < 1440 ? Math.round(mins / 60) + " h" : Math.round(mins / 1440) + " days");
-  $("lockPreview").textContent = blocks > 0 ? ("Unlocks in ~" + when + " (block " + (TIP + blocks) + ")") : "";
+  var el = $("lockPreview"); if (!el) return;
+  if (LOCK_MODE === "blocks") {
+    var b = currentLockBlocks();
+    if (!b) { el.textContent = "Enter how many blocks until it unlocks (~50s each)."; el.className = "preview dim2"; return; }
+    var msb = nowMsUI() + b * BLOCK_MS;
+    el.className = "preview";
+    el.textContent = "Matures " + fmtWhen(msb, true) + " · block " + (TIP + b) + " · in ~" + humanDur(msb);
+    return;
+  }
+  var ms = parseWhen();
+  if (!ms) { el.textContent = "Pick when it unlocks — or tap a preset above."; el.className = "preview dim2"; return; }
+  if (ms <= nowMsUI()) { el.textContent = "That time is in the past — pick a future time."; el.className = "preview errtext"; return; }
+  el.className = "preview";
+  el.textContent = "Matures " + fmtWhen(ms, true) + " · block " + (TIP + whenToBlocks(ms)) + " · in ~" + humanDur(ms);
 }
 function toggleRecipient() {
-  var to = $("lockTo").value;
-  $("recipientRow").classList.toggle("hidden", to !== "someone");
+  $("recipientRow").classList.toggle("hidden", $("lockTo").value !== "someone");
+  refreshPayoutInfo();
 }
+function refreshPayoutInfo() {
+  var el = $("payoutInfo"); if (!el) return;
+  if ($("lockTo").value === "someone") {
+    var mx = ($("lockRecipient").value || "").trim();
+    el.textContent = mx ? ("↳ pays to " + shortA(mx)) : "↳ enter the recipient's Mx address";
+    return;
+  }
+  el.textContent = "↳ resolving your safe address…";
+  if (typeof getOrMintCleanAddr !== "function") return;
+  getOrMintCleanAddr(function (r) {
+    if (r && r.ok) el.textContent = "↳ pays to your safe address " + shortA(r.mx) + " (this node)";
+    else el.textContent = "↳ couldn't get a safe address" + (r && r.error ? " — " + r.error : "");
+  });
+}
+var LOCK_BUSY = false;
 function doLock() {
-  var amount = $("lockAmount").value.trim();
-  var blocks = parseInt($("lockBlocks").value, 10);
+  if (LOCK_BUSY) return;   // guard against double-submit locking funds twice
+  var amount = ($("lockAmount").value || "").trim();
   var to = $("lockTo").value;
-  var msg = $("lockMsg");
+  var msg = $("lockMsg"), btn = $("lockBtn");
   msg.className = "inline-msg"; msg.textContent = "";
-  if (!(Number(amount) > 0)) { msg.className = "inline-msg err"; msg.textContent = "Enter a positive amount."; return; }
-  if (!(blocks > 0)) { msg.className = "inline-msg err"; msg.textContent = "Enter a lock duration in blocks."; return; }
-  function withPayout(hex) {
-    createFutureCash(amount, "0x00", blocks, hex, function (r) {
-      if (r.ok) { msg.className = "inline-msg ok"; msg.textContent = "Locked " + amount + " MINIMA until block " + r.matBlock + "."; $("lockAmount").value = ""; refresh(); }
-      else { msg.className = "inline-msg err"; msg.textContent = r.error; }
+  function fail(m) { msg.className = "inline-msg err"; msg.textContent = m; LOCK_BUSY = false; if (btn) btn.disabled = false; }
+  function ok(m) { msg.className = "inline-msg ok"; msg.textContent = m; LOCK_BUSY = false; if (btn) btn.disabled = false; }
+  if (!(Number(amount) > 0)) { fail("Enter a positive amount."); return; }
+  var blocks = currentLockBlocks();
+  if (!blocks) { fail(LOCK_MODE === "blocks" ? "Enter a block count (1 or more)." : "Pick a maturity date/time in the future."); return; }
+  var ms = nowMsUI() + blocks * BLOCK_MS;   // approx maturity time, for the confirmation text
+  LOCK_BUSY = true; if (btn) btn.disabled = true;
+  msg.className = "inline-msg"; msg.textContent = "Creating stake… (approve it if your node asks)";
+  function withPayout(hex, label) {
+    createFutureCash(amount, "0x00", blocks, hex, ms, function (r) {
+      if (r && r.ok) {
+        ok("✓ Locked " + amount + " MINIMA → " + label + " · matures " + fmtWhen(r.maturityMs || ms) + " (block " + r.matBlock + "). It appears under Pending in a moment.");
+        $("lockAmount").value = "";
+        setTimeout(function () { renderStakes(true); }, 2000);
+      } else { fail((r && r.error) || "Lock failed."); }
     });
   }
   if (to === "someone") {
-    var mx = $("lockRecipient").value.trim();
-    if (!/^M[xX]/.test(mx)) { msg.className = "inline-msg err"; msg.textContent = "Enter the recipient's Mx address."; return; }
-    MDS.cmd("checkaddress address:" + mx, function (r) {
-      var hex = r && r.response && (r.response["0xaddress"] || r.response.address);
-      if (!hex) { msg.className = "inline-msg err"; msg.textContent = "Couldn't resolve that recipient address."; return; }
-      withPayout(hex);
+    var rcp = ($("lockRecipient").value || "").trim();
+    if (/^0x[0-9a-fA-F]{2,}$/.test(rcp)) { withPayout(rcp, shortA(rcp)); return; }   // already a 0x address
+    if (!/^M[xX][0-9A-Za-z]+$/.test(rcp)) { fail("Enter the recipient's Mx (or 0x) address."); return; }
+    MDS.cmd("checkaddress address:" + rcp, function (r) {
+      var resp = r && r.response;                                          // checkaddress hex is under "0x" (or "original")
+      var hex = resp && (resp["0x"] || resp.original || resp["0xaddress"] || resp.address);
+      if (!hex || !/^0x/i.test(hex)) { fail("Couldn't resolve that recipient address."); return; }
+      withPayout(hex, shortA(rcp));
     });
   } else {
-    MDS.cmd("getaddress", function (r) {
-      var hex = r && r.response && r.response.address;
-      if (!hex) { msg.className = "inline-msg err"; msg.textContent = "Couldn't get a payout address."; return; }
-      withPayout(hex);
+    getOrMintCleanAddr(function (r) {
+      if (!r || !r.ok) { fail((r && r.error) || "Couldn't get a safe payout address."); return; }
+      withPayout(r.hex, "your safe address " + shortA(r.mx));
     });
   }
 }
 
+/* ---------- Your stakes (Lock tab) ---------- */
+function isPayoutAtRisk(payout) {
+  if (!LAST_AUDIT || !LAST_AUDIT.atRisk) return false;
+  var p = String(payout || "").toLowerCase();
+  for (var i = 0; i < LAST_AUDIT.atRisk.length; i++) { if (String(LAST_AUDIT.atRisk[i]).toLowerCase() === p) return true; }
+  return false;
+}
+var STAKE_TAB = "pending";
+function setStakeTab(which) {
+  var isP = which === "pending"; STAKE_TAB = which;
+  $("stakesTabPending").classList.toggle("active", isP);
+  $("stakesTabMatured").classList.toggle("active", !isP);
+  $("stakesTabPending").setAttribute("aria-selected", isP);
+  $("stakesTabMatured").setAttribute("aria-selected", !isP);
+  $("stakesPendingList").classList.toggle("hidden", !isP);
+  $("stakesMaturedList").classList.toggle("hidden", isP);
+}
+function filterStakes() {
+  var f = $("stakesFilter"); if (!f) return;
+  var q = (f.value || "").trim().toLowerCase();
+  ["stakesPendingList", "stakesMaturedList"].forEach(function (id) {
+    var box = $(id); if (!box) return;
+    var rows = box.querySelectorAll(".stake-row"), shown = 0;
+    for (var i = 0; i < rows.length; i++) {
+      var hit = !q || (rows[i].getAttribute("data-filter") || "").indexOf(q) > -1;
+      rows[i].classList.toggle("hidden", !hit); if (hit) shown++;
+    }
+    var none = box.querySelector(".filter-none");
+    if (q && rows.length && shown === 0) {
+      if (!none) { none = document.createElement("div"); none.className = "stake-empty dim filter-none"; box.appendChild(none); }
+      none.textContent = 'No stakes match "' + q + '".'; none.classList.remove("hidden");
+    } else if (none) { none.classList.add("hidden"); }
+  });
+}
+function renderStakes(force) {
+  if (typeof listStakes !== "function") return;
+  var pend = $("stakesPendingList"), mat = $("stakesMaturedList");
+  if (!pend || !mat) return;
+  if (force && !pend.querySelector(".stake-row")) pend.innerHTML = '<div class="stake-empty dim">Loading…</div>';
+  listStakes(function (res) {
+    var stakes = (res && res.stakes) || [], tip = (res && res.tip) || 0;
+    var ready = [], pending = [];
+    stakes.forEach(function (s) { (s.ready ? ready : pending).push(s); });
+    pending.sort(function (a, b) { return a.matureBlock - b.matureBlock; });
+    pend.innerHTML = pending.length ? pending.map(function (s) { return stakeRow(s, tip); }).join("") : '<div class="stake-empty dim">No pending stakes. Lock one below and it appears here.</div>';
+    mat.innerHTML = ready.length ? ready.map(function (s) { return stakeRow(s, tip); }).join("") : '<div class="stake-empty dim">Nothing matured yet. The Guardian collects these automatically.</div>';
+    $("stakeCountPending").textContent = pending.length;
+    var mc = $("stakeCountMatured"); mc.textContent = ready.length; mc.classList.toggle("ok", ready.length > 0);
+    filterStakes();
+  });
+}
+function stakeRow(s, tip) {
+  var risk = isPayoutAtRisk(s.payout);
+  var unit = (s.tokenid === "0x00") ? "MINIMA" : "token";
+  var amt = fmtAmt(s.amount), addr = shortA(s.payout);
+  var when, whenCls = "stake-sub";
+  if (s.ready) { when = "ready to collect"; whenCls += " ready"; }
+  else {
+    var blocks = Math.max(0, s.matureBlock - tip), mins = Math.round(blocks * 50 / 60);
+    var human = mins < 90 ? mins + " min" : mins < 1440 ? Math.round(mins / 60) + " h" : Math.round(mins / 1440) + " days";
+    when = "matures in ~" + human + " · block " + s.matureBlock;
+  }
+  var key = (amt + " " + unit + " " + s.payout + " " + addr).toLowerCase();
+  return '<div class="stake-row' + (risk ? " at-risk" : "") + '" data-filter="' + esc(key) + '">'
+    + '<div class="stake-main"><div class="stake-amt">' + esc(amt) + ' <span class="stake-unit">' + unit + '</span>'
+    + (risk ? ' <span class="pill warn stake-flag">reused payout</span>' : '') + '</div>'
+    + '<div class="' + whenCls + '">' + esc(when) + '</div></div>'
+    + '<div class="stake-side"><span class="mono stake-addr">' + esc(addr) + '</span></div></div>';
+}
+
 /* ---------- Activity ---------- */
+function shortTime(ts) { try { return new Date(ts).toLocaleTimeString(); } catch (e) { return ""; } }
+var LOG_CACHE = [];
 function renderLog(s) {
   var box = $("logBox"); if (!box) return;
-  var lg = s.log || [];
-  if (!lg.length) { box.innerHTML = '<div class="dim">No activity yet.</div>'; return; }
+  var lg = s.log || []; LOG_CACHE = lg;
+  if (!lg.length) { box.innerHTML = '<div class="dim">No activity yet. Every collect, sweep and recovery shows here — with the full coin id, token, amount and addresses (copyable).</div>'; return; }
   var h = "";
   for (var i = 0; i < lg.length; i++) {
-    var e = lg[i], cls = e.level === "error" ? "err" : e.level === "warn" ? "warn" : "";
-    h += '<div class="logrow ' + cls + '"><span class="logt">' + esc(new Date(e.ts).toLocaleTimeString()) + '</span> ' + esc(e.msg) + '</div>';
+    var e = lg[i], msg = e.msg || "", cls = e.level === "error" ? "err" : e.level === "warn" ? "warn" : "";
+    var icon = "·";
+    if (/^(SWEPT|Secured|Collected|Recovered|Retired|Swept )/i.test(msg)) { icon = "✓"; if (!cls) cls = "ok"; }
+    else if (/(posted|queued|Detected|Audit|Sweeping|Collecting)/i.test(msg)) icon = "→";
+    if (/(TAKEN|fail|pending|couldn|error)/i.test(msg)) icon = "⚠";
+    var parts = msg.split(" | "), summary = parts[0], detail = parts.length > 1 ? parts.slice(1).join("\n") : "";
+    h += '<div class="logrow ' + cls + '"><div class="logtop"><span class="logi">' + icon + '</span><span class="logt">' + esc(shortTime(e.ts)) + '</span> <span class="logsum">' + esc(summary) + '</span>'
+      + (detail ? ' <button class="logcopy" onclick="copyLog(' + i + ')">copy</button>' : '') + '</div>'
+      + (detail ? '<pre class="logdetail">' + esc(detail) + '</pre>' : '') + '</div>';
   }
   box.innerHTML = h;
+}
+function copyLog(i) {
+  var e = LOG_CACHE[i]; if (!e) return;
+  copyText(String(e.msg || "").split(" | ").join("\n"));
+  toast("Copied to clipboard");
+}
+function copyText(str) {
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(str); return; } } catch (e) {}
+  try { var ta = document.createElement("textarea"); ta.value = str; ta.style.position = "fixed"; ta.style.opacity = "0"; document.body.appendChild(ta); ta.focus(); ta.select(); document.execCommand("copy"); document.body.removeChild(ta); } catch (e) {}
 }
 function doReset() {
   if (!confirm("Reset history? Clears completed records and counts (keeps in-flight rescues + your safe address). Moves no funds.")) return;

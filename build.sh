@@ -21,7 +21,7 @@ node --check service.js && echo "service.js OK ($(wc -l < service.js | tr -d ' '
 node --check guardian.js && node --check ui.js && echo "guardian.js + ui.js OK"
 
 zip -q -r "$OUT_FILE" \
-  dapp.conf favicon.svg index.html mds.js styles.css guardian.js service.js ui.js \
+  dapp.conf icon.png index.html mds.js styles.css guardian.js service.js ui.js \
   -x ".*"
 
 echo "Built: $OUT_FILE  ($(du -h "$OUT_FILE" | cut -f1))"

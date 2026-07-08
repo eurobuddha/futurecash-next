@@ -53,6 +53,7 @@ var g_tablesReady = false;
 var g_vaultLocked = false;
 var g_lockNotified = false;
 var g_atRisk = {};      // canonAddr -> true, the at-risk payout addresses (from the page audit)
+var g_safeMode = "external"; // "external" (a different wallet) or "samenode" (a fresh clean addr on THIS node)
 
 /* ----- ES5 helpers ----- */
 function nowMs() { return (Date && Date.now) ? Date.now() : new Date().getTime(); }
@@ -85,15 +86,24 @@ function getState(coin, port) {
   }
   return undefined;
 }
+// Trampolined: a synchronous next() (common — most items short-circuit) unwinds to the while loop
+// instead of recursing, so a large coin set (hundreds/thousands, mostly skipped) can't overflow the
+// Rhino service stack. An async next() stops the loop and resumes it when the callback fires.
 function eachSeries(arr, iter, done) {
   if (!isArr(arr)) { if (done) done(); return; }
-  var i = 0;
-  function step() {
-    if (i >= arr.length) { if (done) done(); return; }
-    var idx = i; i++;
-    try { iter(arr[idx], idx, step); } catch (e) { step(); }
+  var i = 0, inLoop = false, sync = false;
+  function next() {
+    if (inLoop) { sync = true; return; }   // called synchronously from iter → flag, let the loop advance
+    inLoop = true;
+    while (true) {
+      if (i >= arr.length) { inLoop = false; if (done) done(); return; }
+      var idx = i; i++;
+      sync = false;
+      try { iter(arr[idx], idx, next); } catch (e) { try { MDS.log("[FutureCash][error] eachSeries iter threw: " + errMsg(e)); } catch (x) {} sync = true; }
+      if (!sync) { inLoop = false; return; }   // iter went async → its next() will resume the loop
+    }
   }
-  step();
+  next();
 }
 
 /* ----- Low-level MDS wrappers ----- */
@@ -136,7 +146,14 @@ function loadAtRisk(cb) {
     var arr = []; try { arr = JSON.parse(raw); } catch (e) { arr = []; }
     g_atRisk = {};
     if (isArr(arr)) for (var i = 0; i < arr.length; i++) { if (arr[i]) g_atRisk[canonAddr(arr[i])] = true; }
-    cb();
+    // ALSO flag the node's own RETIRED addresses (script-row key nulled to 0x00) as at-risk. The page
+    // audit only checks the 64 DEFAULT addresses, so a retired (non-default) reused address is invisible
+    // to it — a stake paying out there would be bare-collected onto a forgeable address the guardian
+    // then can't auto-sweep. Flagging forces the rescue path (collect + explicit-key sweep to the safe).
+    retiredAddrs(function (rlist) {
+      for (var j = 0; j < rlist.length; j++) if (rlist[j]) g_atRisk[canonAddr(rlist[j])] = true;
+      cfgGet("safe_mode", "external", function (m) { g_safeMode = (m === "samenode") ? "samenode" : "external"; cb(); });
+    });
   });
 }
 function isAtRisk(addr) { return !!(addr && g_atRisk[canonAddr(addr)] === true); }
@@ -152,19 +169,24 @@ function writeStatus(tip, cb) {
           if (toInt(rows[i].AT_RISK) === 1) { riskN = toInt(rows[i].N); riskA = parseNum(rows[i].A) || 0; }
           else { safeN = toInt(rows[i].N); safeA = parseNum(rows[i].A) || 0; }
         }
-        cfgSet("fc_status", JSON.stringify({
-          lastTip: tip,
-          watching: (c.DETECTED || 0),
-          collecting: (c.COLLECT_POSTED || 0) + (c.COLLECT_POSTED_SAFE || 0),
-          collectedSafe: (c.COLLECTED_SAFE || 0),
-          collected: (c.COLLECTED || 0) + (c.SWEEP_QUEUED || 0),
-          sweeping: (s.PENDING || 0) + (s.SWEEP_POSTED || 0),
-          swept: (s.SWEPT || 0),
-          taken: (s.TAKEN || 0),
-          vaultLocked: g_vaultLocked,
-          readySafeN: safeN, readySafeA: safeA, readyRiskN: riskN, readyRiskA: riskA,
-          atRiskKnown: countKeys(g_atRisk)
-        }), function () { if (cb) cb(); });
+        // Pending at-risk stakes (not yet matured) so the Guardian tab can show what's coming.
+        msql("SELECT COUNT(*) AS N, MIN(mature_block) AS M, SUM(CAST(out_amount AS DOUBLE)) AS A FROM fc_collect WHERE status='DETECTED' AND at_risk=1 AND mature_block>" + toInt(tip) + " AND tokenid='0x00'", function (pr) {
+          var prow = (pr && pr.rows && pr.rows[0]) || {};
+          cfgSet("fc_status", JSON.stringify({
+            lastTip: tip,
+            watching: (c.DETECTED || 0),
+            collecting: (c.COLLECT_POSTED || 0) + (c.COLLECT_POSTED_SAFE || 0),
+            collectedSafe: (c.COLLECTED_SAFE || 0),
+            collected: (c.COLLECTED || 0) + (c.SWEEP_QUEUED || 0),
+            sweeping: (s.PENDING || 0) + (s.SWEEP_POSTED || 0),
+            swept: (s.SWEPT || 0),
+            taken: (s.TAKEN || 0),
+            vaultLocked: g_vaultLocked,
+            readySafeN: safeN, readySafeA: safeA, readyRiskN: riskN, readyRiskA: riskA,
+            pendRiskN: toInt(prow.N), pendRiskSoonest: toInt(prow.M), pendRiskA: parseNum(prow.A) || 0,
+            atRiskKnown: countKeys(g_atRisk)
+          }), function () { if (cb) cb(); });
+        });
       });
     });
   });
@@ -380,7 +402,7 @@ function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSwee
           if (!err) {
             markWriteConfirmed(true, function () {
               if (notifyOn) { try { MDS.notify("Future Cash: collecting matured " + row.OUT_AMOUNT + " " + tokLabel(row.TOKENID) + (bareCollectSafe ? "" : " — will sweep to safe")); } catch (e) {} }
-              logMsg("info", "Collect posted " + short(row.FC_COINID) + (bareCollectSafe ? " [safe]" : " [rescue]"), function () { next(); });
+              logMsg("info", "Collecting " + row.OUT_AMOUNT + " " + tokLabel(row.TOKENID) + (bareCollectSafe ? " [safe]" : " [rescue]") + " | stake:" + row.FC_COINID + " | to:" + row.PAYOUT_ADDRESS, function () { next(); });
             });
           } else { handlePostError(err, "Collect", short(row.FC_COINID), function () { next(); }); }
         });
@@ -402,7 +424,7 @@ function reconcileCollects(tip, cb) {
           var doneStatus = safe ? "COLLECTED_SAFE" : "COLLECTED";
           msql("UPDATE fc_collect SET status='" + doneStatus + "', updated=" + nowMs() + " WHERE fc_coinid=" + q(row.FC_COINID), function () {
             if (safe && notifyOn) { try { MDS.notify("Future Cash: collected " + row.OUT_AMOUNT + " " + tokLabel(row.TOKENID) + " safely"); } catch (e) {} }
-            logMsg("info", (safe ? "Collected (safe) " : "Collected [rescue] ") + short(row.FC_COINID), function () { next(); });
+            logMsg("info", "Collected " + row.OUT_AMOUNT + " " + tokLabel(row.TOKENID) + (safe ? " [safe]" : " [rescue → sweeping next]") + " | stake:" + row.FC_COINID + " | on:" + row.PAYOUT_ADDRESS, function () { next(); });
           });
           return;
         }
@@ -445,9 +467,36 @@ function detectCollectedForSweep(tip, cb) {
           msql("INSERT INTO fc_sweep (coinid,address,tokenid,amount,status,sweep_block,attempts,updated) VALUES (" +
             q(found.coinid) + "," + q(found.address) + "," + q(found.tokenid) + "," + q(coinOutAmount(found)) + ",'PENDING',0,0," + nowMs() + ")", function () {
             msql("UPDATE fc_collect SET status='SWEEP_QUEUED', updated=" + nowMs() + " WHERE fc_coinid=" + q(row.FC_COINID), function () {
-              logMsg("info", "At-risk stake " + short(found.coinid) + " queued for sweep to safe", function () { next(); });
+              logMsg("info", "Queued " + coinOutAmount(found) + " " + tokLabel(found.tokenid) + " (coin " + short(found.coinid) + ") for sweep to safe", function () { next(); });
             });
           });
+        });
+      }, function () { cb(); });
+    });
+  });
+}
+
+// Coins stranded on our RETIRED addresses — bare-collected there before we flagged them at-risk, or any
+// deposit onto a nulled-key address — that aren't already queued. Queue them for the normal sweep;
+// sweepPending signs with the EXPLICIT key from each address's SIGNEDBY script (auto can't, the row key
+// is nulled), lifting them to the configured safe. This drains funds off forgeable addresses continuously.
+function detectStrandedForSweep(tip, cb) {
+  retiredAddrs(function (cands) {
+    if (!cands.length) { cb(); return; }
+    msql("SELECT coinid FROM fc_sweep", function (sr) {
+      var claimed = {}, srows = (sr && sr.rows) || [];
+      for (var k = 0; k < srows.length; k++) claimed[String(srows[k].COINID)] = true;
+      eachSeries(cands, function (addr, idx, next) {
+        mcmd("coins address:" + addr, function (cr) {
+          var coins = (cr && isArr(cr.response)) ? cr.response : [];
+          eachSeries(coins, function (c, j, next2) {
+            if (!c || !c.coinid || c.spent === true || claimed[String(c.coinid)]) { next2(); return; }
+            claimed[String(c.coinid)] = true;
+            msql("INSERT INTO fc_sweep (coinid,address,tokenid,amount,status,sweep_block,attempts,updated) VALUES (" +
+              q(c.coinid) + "," + q(addr) + "," + q(c.tokenid) + "," + q(coinOutAmount(c)) + ",'PENDING',0,0," + nowMs() + ")", function () {
+              logMsg("info", "Stranded " + coinOutAmount(c) + " " + tokLabel(c.tokenid) + " | coin:" + c.coinid + " | on retired:" + addr + " — queued to sweep to safe", function () { next2(); });
+            });
+          }, function () { next(); });
         });
       }, function () { cb(); });
     });
@@ -458,20 +507,27 @@ function sweepPending(tip, safe, cb) {
   msql("SELECT * FROM fc_sweep WHERE status='PENDING'", function (r) {
     var rows = (r && r.rows) || [];
     eachSeries(rows, function (row, idx, next) {
-      msql("UPDATE fc_sweep SET status='SWEEP_POSTED', sweep_block=" + toInt(tip) + ", attempts=attempts+1, updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
-        var id = txid("SWP");
-        buildAndPost(id, [
-          "txncreate id:" + id,
-          "txninput id:" + id + " coinid:" + row.COINID,
-          "txnoutput id:" + id + " address:" + safe + " amount:" + row.AMOUNT + " tokenid:" + row.TOKENID + " storestate:false",
-          "txnsign id:" + id + " publickey:auto",
-          "txnbasics id:" + id + ";txnpost id:" + id
-        ], function (err) {
-          if (!err) { markWriteConfirmed(true, function () { logMsg("info", "Sweep posted " + short(row.COINID) + " -> safe", function () { next(); }); }); }
-          else {
-            if (looksLikeVaultLockError(errMsg(err))) { g_vaultLocked = true; }
-            handlePostError(err, "Sweep", short(row.COINID), function () { next(); });
-          }
+      // Sign with the payout address's REAL key (extracted from its SIGNEDBY script), not publickey:auto
+      // — auto reads the script-row pubkey, which retire nulls to 0x00, so it can't sign a retired
+      // address. The explicit key is still in the keys table and works whether or not it was retired.
+      scriptRowFor(row.ADDRESS, function (srow) {
+        var pkm = (srow && srow.script) ? /SIGNEDBY\((0x[0-9a-fA-F]+)\)/i.exec(srow.script) : null;
+        var signKey = (pkm && pkm[1]) ? pkm[1] : "auto";
+        msql("UPDATE fc_sweep SET status='SWEEP_POSTED', sweep_block=" + toInt(tip) + ", attempts=attempts+1, updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
+          var id = txid("SWP");
+          buildAndPost(id, [
+            "txncreate id:" + id,
+            "txninput id:" + id + " coinid:" + row.COINID,
+            "txnoutput id:" + id + " address:" + safe + " amount:" + row.AMOUNT + " tokenid:" + row.TOKENID + " storestate:false",
+            "txnsign id:" + id + " publickey:" + signKey,
+            "txnbasics id:" + id + ";txnpost id:" + id
+          ], function (err) {
+            if (!err) { markWriteConfirmed(true, function () { logMsg("info", "Sweeping " + row.AMOUNT + " " + tokLabel(row.TOKENID) + " | coin:" + row.COINID + " | from:" + row.ADDRESS + " | to:" + safe, function () { next(); }); }); }
+            else {
+              if (looksLikeVaultLockError(errMsg(err))) { g_vaultLocked = true; }
+              handlePostError(err, "Sweep", short(row.COINID), function () { next(); });
+            }
+          });
         });
       });
     }, function () { cb(); });
@@ -488,7 +544,11 @@ function outputArrivedAtSafe(safe, row, cb) {
       var arr = r.response;
       for (var i = 0; i < arr.length; i++) {
         var c = arr[i];
-        if (!c || !c.coinid || c.spent === true || used[String(c.coinid)]) continue;
+        // In samenode mode the safe is OUR OWN address, so a matching coin that's since been SPENT still
+        // proves it arrived (we then spent it) — don't treat that as a theft. In external mode only an
+        // unspent output counts (a spent one at an external addr isn't ours to interpret).
+        if (!c || !c.coinid || used[String(c.coinid)]) continue;
+        if (c.spent === true && g_safeMode !== "samenode") continue;
         if (String(c.tokenid) !== String(row.TOKENID)) continue;
         if (String(coinOutAmount(c)) !== String(row.AMOUNT)) continue;
         var created = parseNum(c.created);
@@ -512,7 +572,7 @@ function reconcileSweeps(tip, safe, cb) {
             msql("UPDATE fc_sweep SET status='SWEPT'" + noteSql + ", updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
               cfgSet("last_action", "Secured " + row.AMOUNT + " " + tokLabel(row.TOKENID) + " to safe @block " + tip, function () {
                 if (notifyOn) { try { MDS.notify("Future Cash: secured " + row.AMOUNT + " " + tokLabel(row.TOKENID) + " to your safe address"); } catch (e) {} }
-                logMsg("info", "SWEPT " + short(row.COINID) + " to safe address", function () { next(); });
+                logMsg("info", "Secured " + row.AMOUNT + " " + tokLabel(row.TOKENID) + " | coin:" + row.COINID + " | to:" + safe, function () { next(); });
               });
             });
           }
@@ -552,6 +612,9 @@ function reconcileSweeps(tip, safe, cb) {
 
 function isSafeUsable(safe, forbiddenObj) {
   if (!validMx(safe)) return false;
+  // same-node mode: the safe IS one of our own (fresh, clean) addresses — allow it, but never a
+  // reused/at-risk one. external mode: reject anything this node tracks (must be a different wallet).
+  if (g_safeMode === "samenode") return !isAtRisk(safe);
   if (forbiddenObj[safe] === true) return false;
   return true;
 }
@@ -589,9 +652,14 @@ function reconcile(tip) {
                               collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, function () {
                                 reconcileCollects(tip, function () {
                                   detectCollectedForSweep(tip, function () {
-                                    function afterSweep() { reconcileSweeps(tip, safe, function () { finish(); }); }
-                                    if (canSweep) sweepPending(tip, safe, afterSweep);
-                                    else afterSweep();
+                                    function afterStranded() {
+                                      function afterSweep() { reconcileSweeps(tip, safe, function () { finish(); }); }
+                                      if (canSweep) sweepPending(tip, safe, afterSweep);
+                                      else afterSweep();
+                                    }
+                                    // Only hunt stranded coins when we can actually sweep them (usable safe + unlocked).
+                                    if (canSweep) detectStrandedForSweep(tip, afterStranded);
+                                    else afterStranded();
                                   });
                                 });
                               });
@@ -627,15 +695,126 @@ function setSafeAddress(addr, cb) {
     if (sets.allTracked[addr] === true) { cb({ ok: false, error: localErr }); return; }
     addressIsLocal(addr, function (local) {
       if (local) { cb({ ok: false, error: localErr }); return; }
-      cfgSet("safe_address", addr, function () {
-        cfgGet("safe_address", null, function (rb) {
-          if (rb !== addr) { cb({ ok: false, error: "Write did NOT persist (keypair storage is failing on this node)." }); return; }
-          logMsg("info", "Safe address set to " + short(addr), function () { cb({ ok: true }); });
+      cfgSet("safe_mode", "external", function () {
+        cfgSet("safe_address", addr, function () {
+          cfgGet("safe_address", null, function (rb) {
+            if (rb !== addr) { cb({ ok: false, error: "Write did NOT persist (keypair storage is failing on this node)." }); return; }
+            logMsg("info", "Safe address set to " + short(addr) + " (external)", function () { cb({ ok: true }); });
+          });
         });
       });
     });
   });
 }
+
+// A single fresh CLEAN address on THIS node where rescued/swept funds collect. Minted once
+// (newaddress = unused key, defaultaddress=0 so change never routes to it) and reused thereafter.
+// cb({ok:true, mx, hex}) | {ok:false, error}.
+function getOrMintCleanAddr(cb) {
+  cfgGet("clean_addr", null, function (raw) {
+    var blob = null; try { blob = raw ? JSON.parse(raw) : null; } catch (e) { blob = null; }
+    if (blob && blob.mx && blob.hex && validMx(blob.mx) && /^0x/i.test(blob.hex)) { cb({ ok: true, mx: blob.mx, hex: blob.hex }); return; }
+    mcmd("newaddress", function (r) {
+      if (r && r.pending) { cb({ ok: false, error: "Pending — this dapp is in READ mode. Grant WRITE in MiniHub, then retry." }); return; }
+      var resp = r && r.response;
+      var nmx = resp && resp.miniaddress, nhex = resp && resp.address;
+      if (!nmx || !validMx(nmx) || !nhex || !/^0x/i.test(nhex)) { cb({ ok: false, error: "Couldn't mint a fresh address on this node." }); return; }
+      // Store mx+hex as ONE atomic blob so a concurrent mint can't pair addr A's hex with addr B's mx.
+      cfgSet("clean_addr", JSON.stringify({ mx: nmx, hex: nhex }), function () {
+        logMsg("info", "Clean same-node destination = " + short(nmx), function () { cb({ ok: true, mx: nmx, hex: nhex }); });
+      });
+    });
+  });
+}
+
+// Destination for a MANUAL sweep (Recover): honour the configured EXTERNAL safe when rescue is on +
+// external mode + a valid safe is set — so Recover lands funds in the same place the automatic rescue
+// does (e.g. the user's external wallet). Otherwise fall back to a fresh same-node clean address (the
+// local-unstick default, and the samenode-mode behaviour). txnoutput accepts an Mx directly, as
+// sweepPending already does with `safe`. cb({ok:true, mx, hex}) | {ok:false, error}.
+function getSweepDest(cb) {
+  cfgGet("enabled", "0", function (ev) {
+    cfgGet("safe_mode", "external", function (sm) {
+      cfgGet("safe_address", "", function (sa) {
+        if (ev === "1" && sm === "external" && validMx(sa)) { cb({ ok: true, mx: sa, hex: sa }); return; }
+        getOrMintCleanAddr(cb);
+      });
+    });
+  });
+}
+
+// Point the at-risk rescue at a fresh clean address on THIS node (for single-device users).
+function setSafeSameNode(cb) {
+  getOrMintCleanAddr(function (r) {
+    if (!r.ok) { cb(r); return; }
+    cfgSet("safe_mode", "samenode", function () {
+      cfgSet("safe_address", r.mx, function () {
+        cfgGet("safe_address", null, function (rb) {
+          if (rb !== r.mx) { cb({ ok: false, error: "Write did NOT persist (keypair storage failing)." }); return; }
+          logMsg("info", "Safe destination = fresh same-node address " + short(r.mx), function () { cb({ ok: true, address: r.mx }); });
+        });
+      });
+    });
+  });
+}
+
+// Sweep ALL coins off a (reused, forgeable) address to the fresh clean same-node destination. Signs
+// with the reused key once per coin to evacuate — acceptable because the address is already forgeable
+// and speed is the protection. Naturally idempotent (spent coins don't reappear). User-initiated
+// (needs WRITE). cb({ok:true, swept, dest} | {ok:false, error}).
+function sweepAddressToClean(reusedAddr, cb) {
+  if (!/^0x[0-9a-fA-F]+$/.test(reusedAddr) && !validMx(reusedAddr)) { cb({ ok: false, error: "Invalid address." }); return; }
+  scriptRowFor(reusedAddr, function (s) {
+    if (!s) { cb({ ok: false, error: "Address not found on this node." }); return; }
+    var mine = (s.publickey && s.publickey !== "0x00") || (s.script && /SIGNEDBY/i.test(s.script));
+    if (!mine) { cb({ ok: false, error: "That isn't one of your signable addresses." }); return; }
+    var fromHex = s.address;
+    // Sign with the address's REAL public key (from its SIGNEDBY script), NOT publickey:auto — auto
+    // (and `send`) read the script-row pubkey, which retire nulls to 0x00, so they can't sign a
+    // retired address. The explicit key is looked up in the keys table (still present) and works.
+    var pkm = /SIGNEDBY\((0x[0-9a-fA-F]+)\)/i.exec(s.script || "");
+    var signKey = (pkm && pkm[1]) ? pkm[1] : "auto";
+    getSweepDest(function (dest) {
+      if (!dest.ok) { cb(dest); return; }
+      if (canonAddr(dest.hex) === canonAddr(fromHex)) { cb({ ok: false, error: "Destination equals the source address." }); return; }
+      mcmd("coins address:" + fromHex, function (cr) {
+        if (!cr || cr.status !== true || !isArr(cr.response)) { cb({ ok: false, error: "Couldn't read this address's coins — try again." }); return; }
+        var coins = [], resp = cr.response;
+        for (var i = 0; i < resp.length; i++) { var c = resp[i]; if (c && c.coinid && c.spent !== true) coins.push(c); }
+        if (!coins.length) { cb({ ok: true, swept: 0, dest: dest.mx }); return; }
+        var swept = 0, failed = 0, lastErr = null, bailed = false;
+        eachSeries(coins, function (c, idx, next) {
+          if (bailed) { next(); return; }
+          var id = txid("ADS");
+          buildAndPost(id, [
+            "txncreate id:" + id,
+            "txninput id:" + id + " coinid:" + c.coinid,
+            "txnoutput id:" + id + " address:" + dest.hex + " amount:" + coinOutAmount(c) + " tokenid:" + c.tokenid + " storestate:false",
+            "txnsign id:" + id + " publickey:" + signKey,
+            "txnbasics id:" + id + ";txnpost id:" + id
+          ], function (err) {
+            if (!err) {
+              swept++;
+              markWriteConfirmed(true, function () {
+                logMsg("info", "Swept " + coinOutAmount(c) + " " + tokLabel(c.tokenid) + " | coin:" + c.coinid + " | from:" + fromHex + " | to safe:" + dest.mx, function () { next(); });
+              });
+              return;
+            }
+            lastErr = errMsg(err); failed++;
+            if (/pending|READ mode/i.test(lastErr)) { bailed = true; cb({ ok: false, error: "Pending — this dapp is in READ mode. Grant WRITE in MiniHub, then retry." }); return; }
+            logMsg("warn", "Couldn't sweep coin " + short(c.coinid) + " (" + coinOutAmount(c) + " " + tokLabel(c.tokenid) + "): " + lastErr, function () { next(); });
+          });
+        }, function () {
+          if (bailed) return;   // already reported the READ-mode bail
+          logMsg("info", "Swept " + swept + " coin(s) off reused " + short(fromHex) + " -> safe " + short(dest.mx) + (failed ? " (" + failed + " failed)" : ""), function () {
+            cb({ ok: swept > 0, swept: swept, failed: failed, dest: dest.mx, error: (swept === 0 ? (lastErr || "Nothing swept.") : null) });
+          });
+        });
+      });
+    });
+  });
+}
+
 function storageSelfTest(cb) {
   var token = "t" + nowMs();
   cfgSet("kp_selftest", token, function () { cfgGet("kp_selftest", null, function (rb) { cb(rb === token); }); });
@@ -655,31 +834,42 @@ function setNotify(on, cb) { cfgSet("notify", on ? "1" : "0", function () { if (
 function setAtRiskAddrs(addrArray, cb) {
   var arr = isArr(addrArray) ? addrArray : [];
   cfgSet("atrisk_addrs", JSON.stringify(arr), function () {
-    cfgSet("audit_at", "" + nowMs(), function () { logMsg("info", "Audit updated: " + arr.length + " at-risk address(es)", function () { if (cb) cb({ ok: true }); }); });
+    cfgSet("audit_at", "" + nowMs(), function () {
+      // Log ONLY when the at-risk count changes — the page re-audits every ~90s, so logging every run
+      // floods the Activity pane and buries the real actions.
+      cfgGet("audit_logged_n", "-1", function (prev) {
+        if (String(arr.length) === String(prev)) { if (cb) cb({ ok: true }); return; }
+        cfgSet("audit_logged_n", "" + arr.length, function () {
+          logMsg("info", "Audit: " + arr.length + " at-risk address(es)", function () { if (cb) cb({ ok: true }); });
+        });
+      });
+    });
   });
 }
 
 // Create (lock) a FutureCash payment: lock `amount` of `tokenid` until `blocks` from now, payable
 // to `payoutHex` (a 0x address — the caller resolves it, e.g. from getaddress for self, or
 // checkaddress for a recipient Mx). cb({ok}|{ok:false,error}).
-function createFutureCash(amount, tokenid, blocks, payoutHex, cb) {
+function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
   var amt = Number(amount), blk = parseInt(blocks, 10);
   if (!(amt > 0)) { cb({ ok: false, error: "Enter a positive amount." }); return; }
-  if (!(blk > 0)) { cb({ ok: false, error: "Enter a positive lock duration (blocks)." }); return; }
+  if (!(blk > 0)) { cb({ ok: false, error: "Pick a maturity time in the future." }); return; }
   if (!/^0x[0-9a-fA-F]{2,}$/.test(String(payoutHex || ""))) { cb({ ok: false, error: "Payout address unresolved." }); return; }
   var tok = tokenid || "0x00";
+  var matMs = (maturityMs && Number(maturityMs) > 0) ? Math.floor(Number(maturityMs)) : (nowMs() + blk * 50000);
   ensureScriptRegistered(function (contract) {
     if (!contract) { cb({ ok: false, error: "Could not register the FutureCash contract." }); return; }
     mcmd("block", function (b) {
       var tip = b && b.response && parseInt(b.response.block, 10);
       if (!tip) { cb({ ok: false, error: "Could not read the chain tip." }); return; }
       var matBlock = tip + blk;
-      var state = '{"0":"0xFF","1":"' + matBlock + '","2":"' + payoutHex + '","3":"' + nowMs() + '","4":"' + blk + '"}';
+      // port1=maturity block (enforced), port2=payout, port3=maturity timestamp (display), port4=coinage.
+      var state = '{"0":"0xFF","1":"' + matBlock + '","2":"' + payoutHex + '","3":"' + matMs + '","4":"' + blk + '"}';
       var cmd = "send amount:" + amount + " address:" + contract + (isMinima(tok) ? "" : " tokenid:" + tok) + " state:" + state;
       mcmd(cmd, function (res) {
         var arr = isArr(res) ? res : [res], r = arr[0];
-        if (r && r.pending) { cb({ ok: false, error: "Pending — approve in your node's Pending Actions (READ mode)." }); return; }
-        if (r && r.status) { logMsg("info", "Locked " + amount + " " + tokLabel(tok) + " until block " + matBlock, function () { cb({ ok: true, matBlock: matBlock }); }); }
+        if (r && r.pending) { cb({ ok: false, error: "This dapp is in READ mode — approve the lock in your node's Pending Actions, or grant WRITE." }); return; }
+        if (r && r.status) { logMsg("info", "Locked " + amount + " " + tokLabel(tok) + " → " + short(payoutHex) + " · matures block " + matBlock, function () { cb({ ok: true, matBlock: matBlock, payout: payoutHex, maturityMs: matMs }); }); }
         else { cb({ ok: false, error: (r && r.error) || "Send failed." }); }
       });
     });
@@ -746,11 +936,100 @@ function countDefaults(cb) {
   });
 }
 
-// Retire ONE reused default address: confirm it's an active default, refuse while it still holds
-// coins (sweep first), refuse if it would starve the change pool, flip it to watch-only non-default
-// via newscript, then verify against the node. cb({ok}|{ok:false,error}).
+// Does any FutureCash/Maximize stake (pending or matured, unspent) pay out to this address? If so it
+// must NOT be retired — collecting it would deposit funds here, and a retired address can't be swept.
+function addressHasStakes(payoutAddr, cb) {
+  // Resolve to the hex form first: stake payouts (state port 2) are stored hex, and canonAddr can't
+  // bridge hex<->Mx, so an Mx-form caller would otherwise false-negative this fund-safety gate.
+  scriptRowFor(payoutAddr, function (srow) {
+    var target = canonAddr((srow && srow.address) ? srow.address : payoutAddr);
+    var targetRaw = canonAddr(payoutAddr), found = false;
+    function scan(arr) {
+      if (!isArr(arr)) return;
+      for (var i = 0; i < arr.length; i++) {
+        var c = arr[i];
+        if (!c || c.spent === true || !looksLikeFutureCash(c)) continue;
+        var p = getState(c, 2);
+        if (p) { var cp = canonAddr(p); if (cp === target || cp === targetRaw) { found = true; return; } }
+      }
+    }
+    getFcScanAddresses(function (fcAddrs) {
+      mcmd("coins relevant:true", function (r1) {
+        scan(r1 && r1.response);
+        if (found) { cb(true); return; }
+        eachSeries(fcAddrs, function (sa, idx, next) {
+          if (found) { next(); return; }
+          mcmd("coins address:" + sa, function (r2) { scan(r2 && r2.response); next(); });
+        }, function () { cb(found); });
+      });
+    });
+  });
+}
+
+// The node's own RETIRED simple addresses: script-row publickey nulled to 0x00, script EXACTLY
+// "RETURN SIGNEDBY(0x<key>)" (a pure single-sig — NOT a compound contract) of one of THIS node's keys.
+// Excludes old/foreign CONTRACTS (minimaSwap/old-FutureCash, compound scripts) and others' watch scripts.
+// Retire leaves the key in the keys table, so these are still sweepable via the EXPLICIT key. cb([addrHex,...]).
+function retiredAddrs(cb) {
+  mcmd("keys action:list", function (kr) {
+    var ourKeys = {}, karr = (kr && kr.response && isArr(kr.response.keys)) ? kr.response.keys : [];
+    for (var k = 0; k < karr.length; k++) { if (karr[k] && karr[k].publickey) ourKeys[String(karr[k].publickey).toLowerCase()] = true; }
+    mcmd("scripts", function (r) {
+      var arr = (r && isArr(r.response)) ? r.response : [], out = [];
+      for (var i = 0; i < arr.length; i++) {
+        var s = arr[i];
+        if (!s || s.default === true || s.publickey !== "0x00" || !s.address || !s.script) continue;
+        var m = /^RETURN\s+SIGNEDBY\((0x[0-9a-fA-F]+)\)$/i.exec(cleanScript(s.script));
+        if (!m || !ourKeys[String(m[1]).toLowerCase()]) continue;   // not a pure single-sig of OUR key -> skip
+        out.push(s.address);
+      }
+      cb(out);
+    });
+  });
+}
+
+// Retired addresses that STILL hold coins (stuck without the explicit key). cb([{addr, coins}]).
+function listRetiredWithCoins(cb) {
+  retiredAddrs(function (cands) {
+    var out = [];
+    eachSeries(cands, function (a, idx, next) {
+      mcmd("coins address:" + a, function (cr) {
+        var coins = (cr && isArr(cr.response)) ? cr.response : [], n = 0;
+        for (var j = 0; j < coins.length; j++) { if (coins[j] && coins[j].spent !== true) n++; }
+        if (n > 0) out.push({ addr: a, coins: n });
+        next();
+      });
+    }, function () { cb(out); });
+  });
+}
+
+// Sweep every stuck coin off retired addresses to the clean same-node address (explicit-key sign, via
+// sweepAddressToClean). Undoes the retire damage without a reseed. cb({ok, recovered, failed, addresses}).
+function recoverRetiredCoins(cb) {
+  listRetiredWithCoins(function (list) {
+    if (!list.length) { cb({ ok: true, recovered: 0, addresses: 0 }); return; }
+    var i = 0, recovered = 0, failed = 0, addrs = 0;
+    (function nextOne() {
+      if (i >= list.length) { cb({ ok: true, recovered: recovered, failed: failed, addresses: addrs }); return; }
+      var a = list[i]; i++;
+      sweepAddressToClean(a.addr, function (r) {
+        if (r && r.ok) { recovered += (r.swept || 0); addrs++; }
+        else { failed++; if (r && r.error && /READ mode|Pending/i.test(r.error)) { cb({ ok: false, error: r.error }); return; } }
+        nextOne();
+      });
+    })();
+  });
+}
+
+// Retire ONE reused default address: confirm it's an active default, refuse if any stake still pays to
+// it, refuse while it still holds coins (sweep first), refuse if it would starve the change pool, flip
+// it to watch-only non-default via newscript, then verify against the node. cb({ok}|{ok:false,error}).
 function retireAddress(addr, cb) {
-  scriptRowFor(addr, function (s) {
+  // Gate: never retire an address that FutureCash/Maximize stakes still pay out to — those payouts WILL
+  // land here when they mature, and a retired address can't be swept. Keep it live + watched instead.
+  addressHasStakes(addr, function (hasStakes) {
+    if (hasStakes) { cb({ ok: false, error: "Stakes still pay out to this address — they'd land here when they mature and get stuck on the nulled key. Leave it live; the guardian keeps sweeping. Not retiring." }); return; }
+    scriptRowFor(addr, function (s) {
     if (!s) { cb({ ok: false, error: "Address not found on this node." }); return; }
     if (s.default !== true) { cb({ ok: false, error: "Not an active default change address (already retired, or not one of your defaults)." }); return; }
     var script = s.script;
@@ -779,6 +1058,7 @@ function retireAddress(addr, cb) {
         });
       });
     });
+  });
   });
 }
 
@@ -824,6 +1104,8 @@ function countByStatus(table, cb) {
 function getSnapshot(cb) {
   var snap = {};
   cfgGet("safe_address", null, function (v1) { snap.safe = v1;
+  cfgGet("safe_mode", "external", function (sm) { snap.safeMode = sm;
+  cfgGet("clean_addr", null, function (cm) { try { var cb0 = cm ? JSON.parse(cm) : null; snap.cleanMx = cb0 ? cb0.mx : null; } catch (e) { snap.cleanMx = null; }
   cfgGet("enabled", "0", function (v2) { snap.rescueEnabled = (v2 === "1");
   cfgGet("auto_collect_safe", "0", function (v2b) { snap.autoCollectSafe = (v2b === "1");
   cfgGet("notify", "1", function (v3) { snap.notify = (v3 === "1");
@@ -842,5 +1124,36 @@ function getSnapshot(cb) {
         cb(snap);
       });
     });
-  }); }); }); }); }); }); }); });
+  }); }); }); }); }); }); }); }); }); });
+}
+
+// The node's own FutureCash/Maximize stakes (coins paying out to US), for the Lock-tab list.
+// cb({tip, stakes:[{coinid, payout, amount, tokenid, matureBlock, ready}]}).
+function listStakes(cb) {
+  mcmd("block", function (b) {
+    var tip = (b && b.response && parseInt(b.response.block, 10)) || 0;
+    getFcScanAddresses(function (fcAddrs) {
+      getAddressSets(function (sets) {
+        var seen = {}, out = [];
+        function scan(arr) {
+          if (!isArr(arr)) return;
+          for (var i = 0; i < arr.length; i++) {
+            var c = arr[i];
+            if (!c || !c.coinid || seen[c.coinid] || c.spent === true || !looksLikeFutureCash(c)) continue;
+            var payout = getState(c, 2);
+            if (!ownsAddress(sets.ownDefault, payout)) continue;   // only stakes paying to US
+            seen[c.coinid] = true;
+            var mb = toInt(getState(c, 1));
+            out.push({ coinid: c.coinid, payout: payout, amount: coinOutAmount(c), tokenid: c.tokenid, matureBlock: mb, ready: (mb <= tip) });
+          }
+        }
+        mcmd("coins relevant:true", function (r1) {
+          scan(r1 && r1.response);
+          eachSeries(fcAddrs, function (sa, idx, next) {
+            mcmd("coins address:" + sa, function (r2) { scan(r2 && r2.response); next(); });
+          }, function () { cb({ tip: tip, stakes: out }); });
+        });
+      });
+    });
+  });
 }
