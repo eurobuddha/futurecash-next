@@ -36,14 +36,14 @@
     <details class="keys-details">
       <summary>Key audit detail <button class="btn ghost sm" onclick="event.preventDefault();runAudit(true)">Re-audit</button></summary>
       <div id="keyTable" class="keytable"></div>
-      <p class="fineprint">Only your PUBLIC keys are sent to the audit service (safe to share). A leaf key is safe to use once; signing it twice makes it publicly forgeable. "At risk" = a payout address whose key was reused, or whose on-chain signatures exceed this node's counter.</p>
+      <p class="fineprint">Only your PUBLIC keys are sent to the audit service (safe to share). Each leaf key is meant to be used once; signing with it again (key reuse) makes it unsafe to rely on. "At risk" = a payout address whose key was reused, or whose on-chain signatures exceed this node's counter.</p>
     </details>
 
     <!-- At-risk chooser modal -->
     <div id="chooser" class="modal hidden">
       <div class="modalbox">
         <h3>Rescue your at-risk stakes</h3>
-        <p class="dim">Your matured stakes will land on a reused (forgeable) address. Pick how to get them to safety.</p>
+        <p class="dim">Your matured stakes will land on a reused (at-risk) address. Pick how to get them to safety.</p>
         <button class="choice" onclick="chooseFlowA()">
           <b>Quick sweep →</b> collect each matured stake and immediately move it to a safe wallet you provide. Best when the rest of your wallet is clean.
         </button>
@@ -64,7 +64,7 @@
       <input id="safeInput" class="field" placeholder="Mx… external safe address (different node/seed)" spellcheck="false">
       <button class="btn" style="width:100%" onclick="saveSafeAndEnable()">Turn on rescue → external</button>
       <div id="flowAmsg" class="inline-msg"></div>
-      <p class="fineprint">Each rescue signs once with the exposed key to move the coin — acceptable because the key is already forgeable and speed is the protection. The guardian verifies every coin reaches the destination and alarms if one is taken.</p>
+      <p class="fineprint">Each rescue signs once with the reused key to move the coin — acceptable because the key has already been reused and speed is the protection. The guardian verifies every coin reaches the destination and alerts you if one doesn't arrive.</p>
     </div>
 
     <!-- Flow B: hand-off -->
@@ -146,7 +146,7 @@
     </div>
   </section>
 
-  <div class="footer">eurobuddha · Minima · Future Cash v3.1.15</div>
+  <div class="footer">eurobuddha · Minima · Future Cash v3.1.16</div>
 </div>
 
 <div id="toast" class="toast"></div>

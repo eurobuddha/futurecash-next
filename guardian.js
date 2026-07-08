@@ -13,7 +13,7 @@
  *   Collecting a matured FutureCash coin needs NO signature (the script authorises any collector
  *   and VERIFYOUT forces the funds to the pre-committed payout address, state port 2). So COLLECT
  *   is always WOTS-safe. The danger is only that the funds then sit on a payout address whose WOTS
- *   leaf key was REUSED (signed >=2 times => publicly forgeable). This guardian:
+ *   leaf key was REUSED (signed >=2 times => no longer safe). This guardian:
  *     - audits the node's keys (the UI page runs the KeyUses audit and writes the at-risk address
  *       set to keypair `atrisk_addrs`);
  *     - detects your matured/maturing FutureCash coins;
@@ -148,7 +148,7 @@ function loadAtRisk(cb) {
     if (isArr(arr)) for (var i = 0; i < arr.length; i++) { if (arr[i]) g_atRisk[canonAddr(arr[i])] = true; }
     // ALSO flag the node's own RETIRED addresses (script-row key nulled to 0x00) as at-risk. The page
     // audit only checks the 64 DEFAULT addresses, so a retired (non-default) reused address is invisible
-    // to it — a stake paying out there would be bare-collected onto a forgeable address the guardian
+    // to it — a stake paying out there would be bare-collected onto a reused (at-risk) address the guardian
     // then can't auto-sweep. Flagging forces the rescue path (collect + explicit-key sweep to the safe).
     retiredAddrs(function (rlist) {
       for (var j = 0; j < rlist.length; j++) if (rlist[j]) g_atRisk[canonAddr(rlist[j])] = true;
@@ -479,7 +479,7 @@ function detectCollectedForSweep(tip, cb) {
 // Coins stranded on our RETIRED addresses — bare-collected there before we flagged them at-risk, or any
 // deposit onto a nulled-key address — that aren't already queued. Queue them for the normal sweep;
 // sweepPending signs with the EXPLICIT key from each address's SIGNEDBY script (auto can't, the row key
-// is nulled), lifting them to the configured safe. This drains funds off forgeable addresses continuously.
+// is nulled), lifting them to the configured safe. This drains funds off reused (at-risk) addresses continuously.
 function detectStrandedForSweep(tip, cb) {
   retiredAddrs(function (cands) {
     if (!cands.length) { cb(); return; }
@@ -545,7 +545,7 @@ function outputArrivedAtSafe(safe, row, cb) {
       for (var i = 0; i < arr.length; i++) {
         var c = arr[i];
         // In samenode mode the safe is OUR OWN address, so a matching coin that's since been SPENT still
-        // proves it arrived (we then spent it) — don't treat that as a theft. In external mode only an
+        // proves it arrived (we then spent it) — don't treat that as a loss. In external mode only an
         // unspent output counts (a spent one at an external addr isn't ours to interpret).
         if (!c || !c.coinid || used[String(c.coinid)]) continue;
         if (c.spent === true && g_safeMode !== "samenode") continue;
@@ -582,7 +582,7 @@ function reconcileSweeps(tip, safe, cb) {
             if (res.ok && (tip - toInt(row.SWEEP_BLOCK) >= VERIFY_GRACE)) {
               msql("UPDATE fc_sweep SET status='TAKEN', updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
                 if (notifyOn) { try { MDS.notify("Future Cash: ⚠️ a collected stake (" + row.AMOUNT + " " + tokLabel(row.TOKENID) + ") was spent but did NOT reach your safe address. Your old key may be compromised — check now."); } catch (e) {} }
-                logMsg("error", "⚠️ TAKEN: " + short(row.COINID) + " spent but NOT seen at safe — possible reused-key theft", function () { next(); });
+                logMsg("error", "⚠️ ALERT: " + short(row.COINID) + " spent but NOT seen at safe — check for key-reuse loss", function () { next(); });
               });
               return;
             }
@@ -758,8 +758,8 @@ function setSafeSameNode(cb) {
   });
 }
 
-// Sweep ALL coins off a (reused, forgeable) address to the fresh clean same-node destination. Signs
-// with the reused key once per coin to evacuate — acceptable because the address is already forgeable
+// Sweep ALL coins off a reused (at-risk) address to the fresh clean same-node destination. Signs
+// with the reused key once per coin to evacuate — acceptable because the address has already been reused
 // and speed is the protection. Naturally idempotent (spent coins don't reappear). User-initiated
 // (needs WRITE). cb({ok:true, swept, dest} | {ok:false, error}).
 function sweepAddressToClean(reusedAddr, cb) {
@@ -879,7 +879,7 @@ function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
 /* ----- Retire reused addresses -----
  * Minima routes ALL automatic change through Wallet.getDefaultAddress() = a random pick from the
  * node's default addresses (defaultaddress<>0). There is no "avoid" flag and `send` has no change:
- * param, so change keeps landing on reused (forgeable) addresses. We can't heal a reused address in
+ * param, so change keeps landing on reused (at-risk) addresses. We can't heal a reused address in
  * place (the leaf is already exposed), but we CAN stop the node ever funding it again: `newscript`
  * with the address's own script removes the default row and re-adds it as a NON-default, watch-only
  * script (defaultaddress=0, track=1). getDefaultAddress (DB-backed) then never selects it, while the

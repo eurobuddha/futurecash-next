@@ -198,7 +198,7 @@ function renderHarden() {
     var retired = list.filter(function (x) { return !x.isDefault; });
     panel.classList.remove("hidden");
     var h = '<h3>Harden — retire reused addresses</h3>';
-    h += '<p class="dim">These reused (forgeable) addresses of yours are still in the node\'s change rotation, so fresh change keeps landing on them. Retiring one drops it from that rotation for good — kept watch-only, moves no funds.</p>';
+    h += '<p class="dim">These reused (at-risk) addresses of yours are still in the node\'s change rotation, so fresh change keeps landing on them. Retiring one drops it from that rotation for good — kept watch-only, moves no funds.</p>';
     var readyCount = 0;
     actives.forEach(function (x) {
       var empty = (x.coins === 0);
@@ -225,7 +225,7 @@ function retireOne(addr) {
   });
 }
 function sweepAddr(addr) {
-  if (!confirm("Sweep every coin off this reused address to a fresh clean address on THIS node?\n\nIt signs once with the exposed key to move them — recommended, since the address is already forgeable. No coins leave your node.")) return;
+  if (!confirm("Sweep every coin off this reused address to a fresh clean address on THIS node?\n\nIt signs once with the reused key to move them — recommended, since the address has already been reused. No coins leave your node.")) return;
   toast("Sweeping to a clean address…");
   sweepAddressToClean(addr, function (r) {
     if (r && r.ok) toast("Swept " + (r.swept || 0) + " coin(s) → clean " + shortA(r.dest || "") + ". You can retire it now.");
@@ -295,7 +295,7 @@ function renderDash(s) {
   var pendRiskN = c.pendRiskN || 0, pendRiskA = c.pendRiskA || 0, pendSoonest = c.pendRiskSoonest || 0, curTip = c.lastTip || TIP;
   var riskDetail;
   if (riskN) {
-    riskDetail = fmtAmt(riskA) + " MINIMA in " + riskN + " matured stake" + (riskN === 1 ? "" : "s") + " paying out to REUSED (forgeable) addresses — rescuing to safety now.";
+    riskDetail = fmtAmt(riskA) + " MINIMA in " + riskN + " matured stake" + (riskN === 1 ? "" : "s") + " paying out to REUSED (at-risk) addresses — rescuing to safety now.";
   } else if (pendRiskN) {
     riskDetail = fmtAmt(pendRiskA) + " MINIMA in " + pendRiskN + " at-risk stake" + (pendRiskN === 1 ? "" : "s") + " maturing (soonest " + maturesInText(pendSoonest, curTip) + "). The guardian collects + sweeps each the moment it matures.";
   } else {
