@@ -1,0 +1,132 @@
+# Future Cash — User Guide
+
+**Send money to the future.** Lock up MINIMA so it can only be spent after a date you choose — for yourself (savings you can't touch early) or for someone else (a gift that unlocks on their birthday). Future Cash does the locking, watches the clock, and collects the money safely when the time comes.
+
+---
+
+## The 30-second version
+
+1. **Install Future Cash** and switch it to **WRITE** in MiniHub (it will remind you if you forget).
+2. Open the **Stakes** tab, type an amount, pick an unlock date, press **Lock it**.
+3. That's it. When the date arrives, the **Guardian** collects the money for you, safely.
+
+Everything else in this guide is detail. If you only do the three steps above, Future Cash works.
+
+---
+
+## Why there's a "Guardian" (the simple explanation)
+
+Minima wallets sign with **one-time keys**. Each key is meant to be used **once** — like a stamp that fades every time you press it. Use the same key twice and it becomes weaker; use it many times and, in theory, someone could copy your stamp.
+
+Most wallets quietly reuse keys and nobody notices. Future Cash doesn't leave that to chance:
+
+- Before touching your money, it **checks all your keys** (the audit).
+- Money unlocking onto a **fresh, never-reused address** is simply collected. Nothing to worry about.
+- Money unlocking onto a **reused address** is treated as urgent: the Guardian collects it and **immediately moves it to a safe wallet**, before anyone could take advantage.
+
+You don't need to understand the cryptography. Just know: **green means relax, orange means the Guardian is handling it, and the guide below tells you the few things only you can do** (like choosing where rescued money should go).
+
+> **Your money can never be stolen at collection time.** The lock is enforced by the blockchain itself: collected coins can *only* go to the address you chose when you locked them. The Guardian's job is what happens *after* they land.
+
+---
+
+## First time you open Future Cash
+
+1. **The audit runs by itself.** You'll see "Auditing your 64 keys…" and then one of:
+   - ✓ **"No key-reuse risk"** (green) — perfect, nothing to do.
+   - ⚠ **"Key-reuse risk detected"** (orange/red) — don't panic. Your money is still yours. Jump to [If you see a key-reuse warning](#if-you-see-a-key-reuse-warning).
+   - **"Audit incomplete"** — the checking service couldn't be reached. Automatic collecting pauses (on purpose, to be safe) and resumes after the next successful audit. Try **Re-audit** later.
+2. **If you see a big orange banner saying "READ mode — your funds are NOT protected":** open **MiniHub**, find **Future Cash**, and switch it to **WRITE**. In READ mode the app can watch but not act — it can't collect or rescue anything. This is a Minima safety rule; only you can grant it.
+3. Only your **public** keys are ever sent to the audit service. Public keys are safe to share — they can't be used to take your money.
+
+---
+
+## Locking a payment (Stakes tab)
+
+1. Enter the **amount** of MINIMA.
+2. Choose when it **unlocks**:
+   - **Date & time** — use the quick buttons (+1 hour / day / week / month) or pick your own. The preview shows the estimated unlock time.
+   - **Blocks** — for the technically minded (one block ≈ 50 seconds).
+3. Choose who it **pays out to**:
+   - **Me** — the app automatically uses a *fresh, safe* address on your node. Recommended.
+   - **Someone else** — paste their Mx… address. Tell them to install Future Cash too, so their Guardian collects it when it matures.
+4. Press **Lock it**.
+
+Your stake now appears under **Pending** with a countdown. When it matures it moves to **Matured**, and the Guardian takes over.
+
+**Once locked, nobody — not even you — can unlock it early.** That's the point. Double-check the amount and date before pressing the button.
+
+---
+
+## What happens when a stake matures (usually: nothing you need to do)
+
+The Guardian runs in the background whenever your node is on, even with the app closed. On every new block it checks your stakes:
+
+- **Safe stake** (pays out to a clean address) → collected automatically, as long as your key audit is fresh (less than 30 minutes old — the app re-audits when you open it, so just open the app now and then, or leave auto-collect on). You'll see it in the **"Ready to collect — SAFE"** card and in the Activity log.
+- **At-risk stake** (pays out to a reused address) → the Guardian collects it and **immediately sweeps it onward to your safe wallet**, then verifies it actually arrived. For this it needs three things from you, one time only:
+  1. **Rescue turned on** (the app walks you through this),
+  2. **A safe destination** chosen (see next section),
+  3. **Your vault unlocked** (if you use a vault password, the Guardian can't sign while it's locked — you'll see "🔒 vault locked").
+
+If it can't act — READ mode, locked vault, stale audit — it **waits and tells you why** rather than doing something unsafe. Nothing is ever lost by waiting: matured coins stay locked to your payout address until collected.
+
+---
+
+## If you see a key-reuse warning
+
+The orange **"Rescue your at-risk stakes"** panel offers two paths:
+
+- **Quick sweep** (the usual choice) — each matured at-risk stake is collected and immediately moved to a safe place. You pick where:
+  - **"Fresh clean address on THIS node"** — easiest, best if you only have one device. Funds stay on your node, on a brand-new unused address.
+  - **An external wallet** — paste an Mx… address from a *different* node/seed if you have one. Strongest option.
+- **Full seed migration** — only if the audit shows *lots* of reused addresses, meaning your whole wallet seed should be considered compromised. The app hands you off to the **AnyPhraseRecovery** MiniDapp with step-by-step instructions to move *everything* to a clean wallet.
+
+After a rescue, the Guardian confirms every coin arrived. In the extremely unlikely case a coin was spent but never arrived, you'll get a loud **"TAKEN"** alert in the Activity log and a notification — that's the one alarm that means "someone exploited a reused key; check your node and consider full seed migration."
+
+### The "Harden" panel
+
+If the audit finds reused addresses, a **Harden** panel appears. Your node keeps a rotation of "change" addresses, and if a reused one is still in that rotation, fresh money keeps landing on it — like re-locking a broken lock. For each reused address the panel offers:
+
+- **Sweep** — move any coins sitting on it to a fresh clean address (one click, coins stay on your node).
+- **Retire** — once empty, drop it from the rotation for good so it's never used again. No funds move.
+
+Do the sweeps, then **Retire all**, then restart your node to top up the rotation with fresh addresses. Two minutes, done. (If you ever reinstall your node from seed, run Harden again — retirements don't survive a reseed.)
+
+---
+
+## The three tabs at a glance
+
+| Tab | What it's for |
+|---|---|
+| **Guardian** | Health check. Audit result, what's ready to collect, rescue setup, Harden panel. Green = relax. |
+| **Stakes** | Your money. See pending/matured stakes, lock new payments. |
+| **Activity** | The diary. Every action the Guardian took, with times. "Reset history" clears the log only — it never touches your coins. |
+
+---
+
+## Questions people actually ask
+
+**Do I need to keep the app open?**
+No. The Guardian runs with your node. But open the app occasionally — that's when the key audit refreshes, and a fresh audit (under 30 min) is what allows automatic safe collecting.
+
+**My stake matured but nothing happened. Why?**
+In order of likelihood: ① the app is in **READ mode** (fix in MiniHub), ② the audit isn't fresh — open the app or press **Re-audit**, ③ for at-risk stakes: rescue isn't set up or your **vault is locked**, ④ auto-collect is switched off — press the **Collect … safely** button. The Guardian card always tells you which one it's waiting on.
+
+**Can I cancel a lock or get the money early?**
+No. Locks are enforced by the blockchain and cannot be undone by anyone. That's the feature.
+
+**Someone locked money for me. What do I do?**
+Install Future Cash on your node and switch it to WRITE. Your Guardian will spot the stake and collect it when it matures.
+
+**What does the audit send over the internet?**
+Only your **public** keys and addresses — never anything secret. Safe to share by design.
+
+**What's the "reused ×N" in the key table?**
+How many times that key has signed. 1 = normal. 2+ = reused, and the app treats everything landing there as at-risk.
+
+**Does "Reset history" delete my stakes?**
+No. It only clears the Activity log and status display. Your coins and locks live on the blockchain, untouched.
+
+---
+
+*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.1.17*

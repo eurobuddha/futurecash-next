@@ -71,7 +71,7 @@ function doRecover() {
 
 /* ---------- Tabs ---------- */
 function setTab(t) {
-  var tabs = ["guardian", "lock", "activity"];
+  var tabs = ["guardian", "lock", "activity", "help"];
   for (var i = 0; i < tabs.length; i++) {
     var on = tabs[i] === t;
     var v = $("view-" + tabs[i]); if (v) v.classList.toggle("hidden", !on);

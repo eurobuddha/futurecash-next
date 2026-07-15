@@ -21,6 +21,7 @@
     <button id="tab-guardian" class="tab" onclick="setTab('guardian')">Guardian</button>
     <button id="tab-lock" class="tab" onclick="setTab('lock')">Stakes</button>
     <button id="tab-activity" class="tab" onclick="setTab('activity')">Activity</button>
+    <button id="tab-help" class="tab" onclick="setTab('help')">Help</button>
   </div>
 
   <!-- ===================== GUARDIAN ===================== -->
@@ -133,7 +134,7 @@
       <div id="payoutInfo" class="payout-info"></div>
       <div id="lockMsg" class="inline-msg"></div>
       <button id="lockBtn" class="btn ok" onclick="doLock()">Lock it</button>
-      <p class="fineprint">Anyone can trigger the collect at maturity, but the coins can ONLY go to the payout address (enforced on-chain). The Guardian tab collects your matured locks safely — or rescues them if the payout address is reused.</p>
+      <p class="fineprint">Collected coins can ONLY go to the payout address (enforced on-chain). The Guardian tab collects your matured locks safely — or rescues them if the payout address is reused.</p>
     </div>
   </section>
 
@@ -146,7 +147,50 @@
     </div>
   </section>
 
-  <div class="footer">eurobuddha · Minima · Future Cash v3.1.16</div>
+  <!-- ===================== HELP ===================== -->
+  <section id="view-help" class="view hidden">
+    <div class="panel">
+      <h3>The 30-second version</h3>
+      <ol class="steps">
+        <li>Switch Future Cash to <b>WRITE</b> in MiniHub (it reminds you if you forget).</li>
+        <li>On the <b>Stakes</b> tab: enter an amount, pick an unlock date, press <b>Lock it</b>.</li>
+        <li>Done. When the date arrives, the <b>Guardian</b> collects the money for you, safely.</li>
+      </ol>
+      <p class="fineprint">Once locked, nobody — not even you — can unlock it early. That's the point. Double-check the amount and date before locking.</p>
+    </div>
+
+    <div class="panel">
+      <h3>Why there's a Guardian</h3>
+      <p class="dim">Minima signs with <b>one-time keys</b> — like a stamp that fades each time you press it. Using the same key twice weakens it. Future Cash checks all your keys before touching your money:</p>
+      <ol class="steps">
+        <li><b>Green</b> ("No key-reuse risk") — relax. Matured stakes are collected automatically while the audit is fresh (under 30 minutes — opening this app refreshes it).</li>
+        <li><b>Orange</b> ("Key-reuse risk") — your money is still yours. The Guardian collects any at-risk stake and immediately moves it to a safe wallet. It just needs you to pick where, once — the app walks you through it.</li>
+      </ol>
+      <p class="fineprint">Your money can never be stolen at collection time: the blockchain only lets collected coins go to the payout address you chose when locking. Only your PUBLIC keys are ever sent to the audit service — nothing secret.</p>
+    </div>
+
+    <div class="panel">
+      <h3>My stake matured but nothing happened</h3>
+      <ol class="steps">
+        <li>App in <b>READ mode</b>? Switch it to WRITE in MiniHub.</li>
+        <li>Audit not fresh? Open the Guardian tab or press <b>Re-audit</b>.</li>
+        <li>At-risk stake? Rescue must be set up and your <b>vault unlocked</b>.</li>
+        <li>Auto-collect off? Press the <b>Collect … safely</b> button on the Guardian tab.</li>
+      </ol>
+      <p class="fineprint">The Guardian card always shows which one it's waiting on. Nothing is lost by waiting — matured coins stay locked to your payout address until collected.</p>
+    </div>
+
+    <div class="panel">
+      <h3>Quick answers</h3>
+      <p class="dim"><b>Do I need to keep the app open?</b> No — the Guardian runs with your node. Just open the app now and then so the audit stays fresh.</p>
+      <p class="dim"><b>Someone locked money for me?</b> Install Future Cash, switch it to WRITE, and your Guardian collects it at maturity.</p>
+      <p class="dim"><b>What's the Harden panel?</b> If reused addresses are still in your node's change rotation, fresh money keeps landing on them. <b>Sweep</b> coins off, then <b>Retire</b> the address for good, then restart your node. Two minutes.</p>
+      <p class="dim"><b>Does "Reset history" delete my stakes?</b> No — it only clears the Activity log. Coins and locks live on the blockchain, untouched.</p>
+      <a class="btn ghost" href="https://minidapps.minima.global/futurecash/guide.html" target="_blank" rel="noopener">Read the full guide →</a>
+    </div>
+  </section>
+
+  <div class="footer">eurobuddha · Minima · Future Cash v3.1.17</div>
 </div>
 
 <div id="toast" class="toast"></div>
