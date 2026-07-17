@@ -264,7 +264,7 @@ function updateModeBanner(s) {
   var mb = $("modeBanner"); if (!mb) return;
   if (s && s.mode === "READ") {
     mb.className = "mode-banner";
-    mb.innerHTML = '⚠ <b>READ mode — your funds are NOT protected.</b> The guardian can\'t collect or sweep matured stakes. Open <b>MiniHub → Future Cash</b> and switch it to <b>WRITE</b> to turn protection on.';
+    mb.innerHTML = '⚠ <b>READ mode — Future Cash cannot work like this.</b> This version runs as a background daemon: it watches your stakes and auto-collects them the moment they mature. In READ mode every action gets stuck as a "pending request" — and approving those by hand will not work, because the daemon must act unattended. Open <b>MiniHub → Future Cash</b> and switch it to <b>WRITE</b>. Prefer a fully manual app with no background daemon? <a href="https://eurobuddha.com/store/dapps/futurecash-2.7.1.mds.zip">Download classic Future Cash 2.7.1</a> (no key-reuse protection).';
   } else { mb.className = "mode-banner hidden"; mb.innerHTML = ""; }
 }
 
@@ -272,7 +272,7 @@ function renderDash(s) {
   var c = s.counts || {};
   var safeN = c.readySafeN || 0, safeA = c.readySafeA || 0, riskN = c.readyRiskN || 0, riskA = c.readyRiskA || 0;
   var body = $("dashBody"); if (!body) return;
-  var mode = s.mode === "READ" ? '<span class="pill warn">READ mode — grant WRITE in MiniHub to act</span>' : '';
+  var mode = s.mode === "READ" ? '<span class="pill warn">READ mode — switch to WRITE in MiniHub (pending approvals don\'t work)</span>' : '';
   var locked = (c.vaultLocked) ? '<span class="pill warn">🔒 vault locked — unlock to sweep</span>' : '';
   var audited = s.auditAt ? ("audited " + timeAgo(s.auditAt)) : "not audited yet";
 
@@ -284,7 +284,7 @@ function renderDash(s) {
   var safeAction = '';
   if (safeN) {
     if (s.autoCollectSafe) safeAction = '<span class="pill ok">auto-collecting</span> <button class="btn ghost" onclick="toggleSafe(false)">Stop</button>';
-    else if (auditUsable) safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Collect ' + fmtAmt(safeA) + ' MINIMA safely</button>';
+    else if (auditUsable) safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Collect ' + fmtAmt(safeA) + ' MINIMA safely</button> <button class="btn ghost" onclick="collectAllSafeNow()">Collect all now</button>';
     else safeAction = '<span class="pill warn">run a full audit to enable safe collect</span>';
   }
   html += card("safe", "Ready to collect — SAFE",
@@ -548,12 +548,57 @@ function stakeRow(s, tip) {
     var human = mins < 90 ? mins + " min" : mins < 1440 ? Math.round(mins / 60) + " h" : Math.round(mins / 1440) + " days";
     when = "matures in ~" + human + " · block " + s.matureBlock;
   }
+  // Manual collect: only for safe payouts backed by a fresh full audit (guardian re-checks both).
+  // At-risk stakes stay on the rescue path — no bare-collect button for them.
+  var action = "";
+  if (s.ready && !risk) {
+    var auditUsable = !!(LAST_AUDIT && LAST_AUDIT.full);
+    action = auditUsable
+      ? '<button class="btn ok sm" onclick="collectOne(\'' + escJs(s.coinid) + '\')">Collect now</button>'
+      : '<button class="btn ghost sm" onclick="runAudit(true)">Re-audit to collect</button>';
+  }
   var key = (amt + " " + unit + " " + s.payout + " " + addr).toLowerCase();
   return '<div class="stake-row' + (risk ? " at-risk" : "") + '" data-filter="' + esc(key) + '">'
     + '<div class="stake-main"><div class="stake-amt">' + esc(amt) + ' <span class="stake-unit">' + unit + '</span>'
     + (risk ? ' <span class="pill warn stake-flag">reused payout</span>' : '') + '</div>'
     + '<div class="' + whenCls + '">' + esc(when) + '</div></div>'
-    + '<div class="stake-side"><span class="mono stake-addr">' + esc(addr) + '</span></div></div>';
+    + '<div class="stake-side"><span class="mono stake-addr">' + esc(addr) + '</span>'
+    + (action ? '<div class="stake-act">' + action + '</div>' : '') + '</div></div>';
+}
+
+/* ---------- Manual collect ---------- */
+function collectOne(coinid) {
+  toast("Collecting…");
+  collectStakeNow(coinid, function (r) {
+    if (r && r.ok) {
+      toast("Collect posted — confirms in about a block.");
+      setTimeout(function () { renderStakes(true); refresh(); }, 2500);
+    } else toast((r && r.error) || "Collect failed", true);
+  });
+}
+function collectAllSafeNow() {
+  listStakes(function (res) {
+    var stakes = ((res && res.stakes) || []).filter(function (s) { return s.ready && !isPayoutAtRisk(s.payout); });
+    if (!stakes.length) { toast("No safe matured stakes to collect."); return; }
+    toast("Collecting " + stakes.length + " stake" + (stakes.length === 1 ? "" : "s") + "…");
+    var i = 0, done = 0, failed = 0, lastErr = null;
+    (function nextOne() {
+      if (i >= stakes.length) {
+        if (failed) toast("Posted " + done + " collect(s) · " + failed + " failed: " + (lastErr || ""), true);
+        else toast("Posted " + done + " collect(s) — they confirm in about a block.");
+        setTimeout(function () { renderStakes(true); refresh(); }, 2500);
+        return;
+      }
+      var s = stakes[i]; i++;
+      collectStakeNow(s.coinid, function (r) {
+        if (r && r.ok) { done++; nextOne(); return; }
+        failed++; lastErr = (r && r.error) || "unknown error";
+        // A blocking condition (READ mode, stale audit) fails every remaining stake identically — stop.
+        if (/READ mode|audit/i.test(lastErr)) { toast(lastErr, true); return; }
+        nextOne();
+      });
+    })();
+  });
 }
 
 /* ---------- Activity ---------- */

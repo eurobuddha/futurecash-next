@@ -152,7 +152,7 @@
     <div class="panel">
       <h3>The 30-second version</h3>
       <ol class="steps">
-        <li>Switch Future Cash to <b>WRITE</b> in MiniHub (it reminds you if you forget).</li>
+        <li>Switch Future Cash to <b>WRITE</b> in MiniHub (it reminds you if you forget). Don't leave it on READ: Future Cash runs as a background daemon that auto-collects your stakes, so actions stall as pending requests and approving them by hand won't work — WRITE is required. Prefer a fully manual app? <a href="https://eurobuddha.com/store/dapps/futurecash-2.7.1.mds.zip">Classic Future Cash 2.7.1</a> (no key-reuse protection).</li>
         <li>On the <b>Stakes</b> tab: enter an amount, pick an unlock date, press <b>Lock it</b>.</li>
         <li>Done. When the date arrives, the <b>Guardian</b> collects the money for you, safely.</li>
       </ol>
@@ -175,7 +175,7 @@
         <li>App in <b>READ mode</b>? Switch it to WRITE in MiniHub.</li>
         <li>Audit not fresh? Open the Guardian tab or press <b>Re-audit</b>.</li>
         <li>At-risk stake? Rescue must be set up and your <b>vault unlocked</b>.</li>
-        <li>Auto-collect off? Press the <b>Collect … safely</b> button on the Guardian tab.</li>
+        <li>Auto-collect off? Press <b>Collect now</b> on the stake itself, or <b>Collect all now</b> on the Guardian tab.</li>
       </ol>
       <p class="fineprint">The Guardian card always shows which one it's waiting on. Nothing is lost by waiting — matured coins stay locked to your payout address until collected.</p>
     </div>
@@ -190,7 +190,7 @@
     </div>
   </section>
 
-  <div class="footer">eurobuddha · Minima · Future Cash v3.1.17</div>
+  <div class="footer">eurobuddha · Minima · Future Cash v3.1.18</div>
 </div>
 
 <div id="toast" class="toast"></div>

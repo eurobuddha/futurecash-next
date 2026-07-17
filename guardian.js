@@ -295,7 +295,7 @@ function handlePostError(e, what, idshort, cb) {
   var msg = errMsg(e);
   if (/pending|READ mode/i.test(msg)) {
     markWriteConfirmed(false, function () {
-      logMsg("error", what + " is PENDING — this dapp is in READ mode, so it can't act unattended. Grant WRITE in MiniHub.", function () { if (cb) cb(); });
+      logMsg("error", what + " is stuck as a PENDING request — Future Cash can't act unattended in READ mode. Switch it to WRITE in MiniHub.", function () { if (cb) cb(); });
     });
   } else { logMsg("error", what + " post failed " + idshort + ": " + msg, function () { if (cb) cb(); }); }
 }
@@ -715,7 +715,7 @@ function getOrMintCleanAddr(cb) {
     var blob = null; try { blob = raw ? JSON.parse(raw) : null; } catch (e) { blob = null; }
     if (blob && blob.mx && blob.hex && validMx(blob.mx) && /^0x/i.test(blob.hex)) { cb({ ok: true, mx: blob.mx, hex: blob.hex }); return; }
     mcmd("newaddress", function (r) {
-      if (r && r.pending) { cb({ ok: false, error: "Pending — this dapp is in READ mode. Grant WRITE in MiniHub, then retry." }); return; }
+      if (r && r.pending) { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
       var resp = r && r.response;
       var nmx = resp && resp.miniaddress, nhex = resp && resp.address;
       if (!nmx || !validMx(nmx) || !nhex || !/^0x/i.test(nhex)) { cb({ ok: false, error: "Couldn't mint a fresh address on this node." }); return; }
@@ -801,7 +801,7 @@ function sweepAddressToClean(reusedAddr, cb) {
               return;
             }
             lastErr = errMsg(err); failed++;
-            if (/pending|READ mode/i.test(lastErr)) { bailed = true; cb({ ok: false, error: "Pending — this dapp is in READ mode. Grant WRITE in MiniHub, then retry." }); return; }
+            if (/pending|READ mode/i.test(lastErr)) { bailed = true; cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
             logMsg("warn", "Couldn't sweep coin " + short(c.coinid) + " (" + coinOutAmount(c) + " " + tokLabel(c.tokenid) + "): " + lastErr, function () { next(); });
           });
         }, function () {
@@ -829,6 +829,59 @@ function setRescueEnabled(on, cb) {
 }
 function setAutoCollectSafe(on, cb) { cfgSet("auto_collect_safe", on ? "1" : "0", function () { logMsg("info", "Auto-collect safe stakes " + (on ? "ON" : "OFF"), function () { if (cb) cb({ ok: true }); }); }); }
 function setNotify(on, cb) { cfgSet("notify", on ? "1" : "0", function () { if (cb) cb({ ok: true }); }); }
+
+// Manually bare-collect ONE matured stake now (page-invoked). Same WOTS-safety gates as the
+// engine: refuses at-risk payouts (the rescue path owns those) and refuses without a fresh full
+// audit. Posts directly and leaves fc_collect alone — the next reconcile sees the coin spent and
+// marks its row COLLECTED. cb({ok, amount, tokenid}|{ok:false, error}).
+function collectStakeNow(coinid, cb) {
+  if (!coinid) { cb({ ok: false, error: "No stake specified." }); return; }
+  mcmd("block", function (b) {
+    var tip = (b && b.response && parseInt(b.response.block, 10)) || 0;
+    mcmd("coins coinid:" + coinid, function (r) {
+      var arr = (r && isArr(r.response)) ? r.response : [];
+      var coin = null;
+      for (var i = 0; i < arr.length; i++) { if (arr[i] && arr[i].coinid === coinid && arr[i].spent !== true) { coin = arr[i]; break; } }
+      if (!coin) { cb({ ok: false, error: "Stake not found — it may already be collected." }); return; }
+      if (!looksLikeFutureCash(coin)) { cb({ ok: false, error: "Not a FutureCash stake." }); return; }
+      var s1 = parseNum(getState(coin, 1)), s4 = parseNum(getState(coin, 4)), created = parseNum(coin.created);
+      var matured = (s1 != null && tip >= s1) || (s4 != null && created != null && (tip - created) >= s4);
+      if (!matured) { cb({ ok: false, error: "Not matured yet — unlocks at block " + s1 + " (now " + tip + ")." }); return; }
+      var payout = getState(coin, 2), outAmt = coinOutAmount(coin), tok = coin.tokenid;
+      loadAtRisk(function () {
+        if (isAtRisk(payout)) { cb({ ok: false, error: "This stake pays out to an at-risk address — the Guardian rescues it with collect + sweep instead. Set up rescue on the Guardian tab." }); return; }
+        cfgGet("audit_ok", "0", function (okv) {
+          cfgGet("audit_at", "0", function (atv) {
+            var fresh = (okv === "1") && ((nowMs() - toInt(atv)) < AUDIT_FRESH_MS);
+            if (!fresh) { cb({ ok: false, error: "Run a key audit first (Guardian tab → Re-audit), then collect." }); return; }
+            var id = txid("COL");
+            buildAndPost(id, [
+              "txncreate id:" + id,
+              "txninput id:" + id + " coinid:" + coin.coinid,
+              "txnoutput id:" + id + " address:" + payout + " amount:" + outAmt + " tokenid:" + tok + " storestate:false",
+              "txnbasics id:" + id + ";txnpost id:" + id
+            ], function (err) {
+              if (err) {
+                var msg = errMsg(err);
+                if (/pending|READ mode/i.test(msg)) {
+                  markWriteConfirmed(false, function () { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); });
+                  return;
+                }
+                cb({ ok: false, error: msg });
+                return;
+              }
+              markWriteConfirmed(true, function () {
+                logMsg("info", "Manual collect posted: " + outAmt + " " + tokLabel(tok) + " | stake:" + short(coinid) + " | to:" + short(payout), function () {
+                  cb({ ok: true, amount: outAmt, tokenid: tok });
+                });
+              });
+            });
+          });
+        });
+      });
+    });
+  });
+}
 
 // Write the at-risk address set (called by the page after it runs the KeyUses audit).
 function setAtRiskAddrs(addrArray, cb) {
@@ -868,7 +921,7 @@ function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
       var cmd = "send amount:" + amount + " address:" + contract + (isMinima(tok) ? "" : " tokenid:" + tok) + " state:" + state;
       mcmd(cmd, function (res) {
         var arr = isArr(res) ? res : [res], r = arr[0];
-        if (r && r.pending) { cb({ ok: false, error: "This dapp is in READ mode — approve the lock in your node's Pending Actions, or grant WRITE." }); return; }
+        if (r && r.pending) { cb({ ok: false, error: "Future Cash doesn't work in READ mode — switch it to WRITE in MiniHub, then lock again." }); return; }
         if (r && r.status) { logMsg("info", "Locked " + amount + " " + tokLabel(tok) + " → " + short(payoutHex) + " · matures block " + matBlock, function () { cb({ ok: true, matBlock: matBlock, payout: payoutHex, maturityMs: matMs }); }); }
         else { cb({ ok: false, error: (r && r.error) || "Send failed." }); }
       });
@@ -1049,7 +1102,7 @@ function retireAddress(addr, cb) {
         // Flip to watch-only non-default. newscript removes the existing (default) row then re-adds
         // the same script with defaultaddress=0, track=true.
         mcmd('newscript trackall:true script:"' + script + '"', function (nr) {
-          if (nr && nr.pending) { cb({ ok: false, error: "Pending — this dapp is in READ mode. Grant WRITE in MiniHub, then retry." }); return; }
+          if (nr && nr.pending) { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
           if (!nr || !nr.status) { cb({ ok: false, error: (nr && nr.error) || "Retire command failed." }); return; }
           scriptRowFor(addrHex, function (v) {
             if (v && v.default === true) { cb({ ok: false, error: "Retire didn't take effect — the address is still a default." }); return; }

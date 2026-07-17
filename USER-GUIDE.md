@@ -36,7 +36,7 @@ You don't need to understand the cryptography. Just know: **green means relax, o
    - ✓ **"No key-reuse risk"** (green) — perfect, nothing to do.
    - ⚠ **"Key-reuse risk detected"** (orange/red) — don't panic. Your money is still yours. Jump to [If you see a key-reuse warning](#if-you-see-a-key-reuse-warning).
    - **"Audit incomplete"** — the checking service couldn't be reached. Automatic collecting pauses (on purpose, to be safe) and resumes after the next successful audit. Try **Re-audit** later.
-2. **If you see a big orange banner saying "READ mode — your funds are NOT protected":** open **MiniHub**, find **Future Cash**, and switch it to **WRITE**. In READ mode the app can watch but not act — it can't collect or rescue anything. This is a Minima safety rule; only you can grant it.
+2. **If you see a big orange banner saying "READ mode — Future Cash cannot work like this":** open **MiniHub**, find **Future Cash**, and switch it to **WRITE**. Future Cash runs as a background daemon that auto-collects your stakes the moment they mature — in READ mode every action gets stuck as a "pending request", and approving those by hand will not work, because the daemon must act unattended. WRITE is required; it's a Minima safety rule that only you can grant. Prefer a fully manual app with no background daemon? [Download classic Future Cash 2.7.1](https://eurobuddha.com/store/dapps/futurecash-2.7.1.mds.zip) (no key-reuse protection).
 3. Only your **public** keys are ever sent to the audit service. Public keys are safe to share — they can't be used to take your money.
 
 ---
@@ -62,7 +62,7 @@ Your stake now appears under **Pending** with a countdown. When it matures it mo
 
 The Guardian runs in the background whenever your node is on, even with the app closed. On every new block it checks your stakes:
 
-- **Safe stake** (pays out to a clean address) → collected automatically, as long as your key audit is fresh (less than 30 minutes old — the app re-audits when you open it, so just open the app now and then, or leave auto-collect on). You'll see it in the **"Ready to collect — SAFE"** card and in the Activity log.
+- **Safe stake** (pays out to a clean address) → collected automatically, as long as your key audit is fresh (less than 30 minutes old — the app re-audits when you open it, so just open the app now and then, or leave auto-collect on). You'll see it in the **"Ready to collect — SAFE"** card and in the Activity log. Prefer to do it yourself? Every safe matured stake also has its own **Collect now** button on the Stakes tab, and the Guardian tab has **Collect all now**.
 - **At-risk stake** (pays out to a reused address) → the Guardian collects it and **immediately sweeps it onward to your safe wallet**, then verifies it actually arrived. For this it needs three things from you, one time only:
   1. **Rescue turned on** (the app walks you through this),
   2. **A safe destination** chosen (see next section),
@@ -94,13 +94,14 @@ Do the sweeps, then **Retire all**, then restart your node to top up the rotatio
 
 ---
 
-## The three tabs at a glance
+## The four tabs at a glance
 
 | Tab | What it's for |
 |---|---|
 | **Guardian** | Health check. Audit result, what's ready to collect, rescue setup, Harden panel. Green = relax. |
-| **Stakes** | Your money. See pending/matured stakes, lock new payments. |
+| **Stakes** | Your money. See pending/matured stakes, collect matured ones, lock new payments. |
 | **Activity** | The diary. Every action the Guardian took, with times. "Reset history" clears the log only — it never touches your coins. |
+| **Help** | The short version of this guide, always in your pocket. |
 
 ---
 
@@ -110,7 +111,7 @@ Do the sweeps, then **Retire all**, then restart your node to top up the rotatio
 No. The Guardian runs with your node. But open the app occasionally — that's when the key audit refreshes, and a fresh audit (under 30 min) is what allows automatic safe collecting.
 
 **My stake matured but nothing happened. Why?**
-In order of likelihood: ① the app is in **READ mode** (fix in MiniHub), ② the audit isn't fresh — open the app or press **Re-audit**, ③ for at-risk stakes: rescue isn't set up or your **vault is locked**, ④ auto-collect is switched off — press the **Collect … safely** button. The Guardian card always tells you which one it's waiting on.
+In order of likelihood: ① the app is in **READ mode** (fix in MiniHub — pending approvals don't work), ② the audit isn't fresh — open the app or press **Re-audit**, ③ for at-risk stakes: rescue isn't set up or your **vault is locked**, ④ auto-collect is switched off — press **Collect now** on the stake itself, or **Collect all now** on the Guardian tab. The Guardian card always tells you which one it's waiting on.
 
 **Can I cancel a lock or get the money early?**
 No. Locks are enforced by the blockchain and cannot be undone by anyone. That's the feature.
@@ -129,4 +130,4 @@ No. It only clears the Activity log and status display. Your coins and locks liv
 
 ---
 
-*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.1.17*
+*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.1.18*
