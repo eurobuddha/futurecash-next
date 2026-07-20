@@ -208,23 +208,40 @@ function ensureTables(cb) {
 }
 function cleanScript(s) { return String(s || "").replace(/\s+/g, " ").trim(); }
 
+// Address lookup ONLY — assumes the script is already registered. Callers on the hot path (every
+// reconcile) use this; registration itself is asserted at boot by registerFcScript, exactly as
+// classic 2.7.1 does. See registerFcScript for why that assertion must be unconditional.
 function ensureScriptRegistered(cb) {
   cfgGet("script_address", null, function (cached) {
     if (cached) { cb(cached); return; }
-    mcmd('newscript trackall:true clean:true script:"' + FCSCRIPT + '"', function (nr) {
-      var addr = (nr && nr.response && nr.response.address) ? nr.response.address : null;
-      function done(a) {
-        if (a) { cfgSet("script_address", a, function () { logMsg("info", "FutureCash script address: " + short(a), function () { cb(a); }); }); }
-        else cb(null);
+    registerFcScript(cb);
+  });
+}
+// Assert the contract script exists in THIS node's script table. Call this UNCONDITIONALLY at every
+// boot — never gated on a cache. Classic Future Cash 2.7.1 does exactly this (AppContext.tsx, on
+// "inited") and cannot get stuck as a result; `newscript` is idempotent, so re-registering an
+// existing script is a harmless no-op returning the same address.
+//
+// We previously skipped it whenever `script_address` was cached. But the cache lives in MDS keypair
+// storage and the script lives in the node DB — a node restored, re-synced or rebuilt keeps the
+// cache and loses the script. Detection still worked (KNOWN_FC_ADDRESSES is hardcoded) and locking
+// still worked (a send needs no script), so the gap only appeared at SPEND time: txnbasics attached
+// no script, txnpost returned status:true, the chain rejected the transaction, and the collect
+// retried forever in silence. One saved command per boot is not worth unspendable stakes.
+function registerFcScript(cb) {
+  mcmd('newscript trackall:true clean:true script:"' + FCSCRIPT + '"', function (nr) {
+    var addr = (nr && nr.response && nr.response.address) ? nr.response.address : null;
+    function done(a) {
+      if (a) { cfgSet("script_address", a, function () { logMsg("info", "FutureCash script address | address:" + a, function () { cb(a); }); }); }
+      else cb(null);
+    }
+    if (addr) { done(addr); return; }
+    mcmd("scripts", function (sr) {
+      var arr = (sr && isArr(sr.response)) ? sr.response : [];
+      for (var i = 0; i < arr.length; i++) {
+        if (arr[i] && cleanScript(arr[i].script) === cleanScript(FCSCRIPT)) { addr = arr[i].address; break; }
       }
-      if (addr) { done(addr); return; }
-      mcmd("scripts", function (sr) {
-        var arr = (sr && isArr(sr.response)) ? sr.response : [];
-        for (var i = 0; i < arr.length; i++) {
-          if (arr[i] && cleanScript(arr[i].script) === cleanScript(FCSCRIPT)) { addr = arr[i].address; break; }
-        }
-        done(addr);
-      });
+      done(addr);
     });
   });
 }
@@ -333,7 +350,7 @@ function detectFutureCash(tip, ownObj, fcAddrList, cb) {
         var tok = c.tokenid, outAmt = coinOutAmount(c);
         msql("INSERT INTO fc_collect (fc_coinid,payout_address,tokenid,out_amount,mature_block,at_risk,status,collect_block,attempts,updated) VALUES (" +
           q(c.coinid) + "," + q(payout) + "," + q(tok) + "," + q(outAmt) + "," + matB + "," + risk + ",'DETECTED',0,0," + nowMs() + ")", function () {
-          logMsg("info", "Detected FutureCash " + short(c.coinid) + " -> " + short(payout) + " (" + outAmt + " " + tokLabel(tok) + ")" + (risk ? " [AT RISK]" : ""), function () { next(); });
+          logMsg("info", "Detected FutureCash (" + outAmt + " " + tokLabel(tok) + ")" + (risk ? " [AT RISK]" : "") + " | stake:" + c.coinid + " | to:" + payout, function () { next(); });
         });
       }
     });
@@ -434,8 +451,8 @@ function reconcileCollects(tip, cb) {
           msql("UPDATE fc_collect SET status='DETECTED', updated=" + nowMs() + " WHERE fc_coinid=" + q(row.FC_COINID), function () {
             if (toInt(row.ATTEMPTS) === MAX_ATTEMPTS) {
               if (notifyOn) { try { MDS.notify("Future Cash: a collection keeps failing — check this node"); } catch (e) {} }
-              logMsg("error", "Collect still failing after " + row.ATTEMPTS + " tries " + short(row.FC_COINID), function () { next(); });
-            } else { logMsg("warn", "Collect retry scheduled " + short(row.FC_COINID), function () { next(); }); }
+              logMsg("error", "Collect still failing after " + row.ATTEMPTS + " tries | stake:" + row.FC_COINID + " | to:" + row.PAYOUT_ADDRESS, function () { next(); });
+            } else { logMsg("warn", "Collect retry scheduled | stake:" + row.FC_COINID + " | to:" + row.PAYOUT_ADDRESS, function () { next(); }); }
           });
         } else next();
       });
@@ -469,7 +486,7 @@ function detectCollectedForSweep(tip, cb) {
           msql("INSERT INTO fc_sweep (coinid,address,tokenid,amount,status,sweep_block,attempts,updated) VALUES (" +
             q(found.coinid) + "," + q(found.address) + "," + q(found.tokenid) + "," + q(coinOutAmount(found)) + ",'PENDING',0,0," + nowMs() + ")", function () {
             msql("UPDATE fc_collect SET status='SWEEP_QUEUED', updated=" + nowMs() + " WHERE fc_coinid=" + q(row.FC_COINID), function () {
-              logMsg("info", "Queued " + coinOutAmount(found) + " " + tokLabel(found.tokenid) + " (coin " + short(found.coinid) + ") for sweep to safe", function () { next(); });
+              logMsg("info", "Queued " + coinOutAmount(found) + " " + tokLabel(found.tokenid) + " for sweep to safe | coin:" + found.coinid + " | on:" + found.address, function () { next(); });
             });
           });
         });
@@ -588,14 +605,14 @@ function reconcileSweeps(tip, safe, cb) {
             if (res.ok && (tip - toInt(row.SWEEP_BLOCK) >= VERIFY_GRACE)) {
               msql("UPDATE fc_sweep SET status='TAKEN', updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
                 if (notifyOn) { try { MDS.notify("Future Cash: ⚠️ a collected stake (" + row.AMOUNT + " " + tokLabel(row.TOKENID) + ") was spent but did NOT reach your safe address. Your old key may be compromised — check now."); } catch (e) {} }
-                logMsg("error", "⚠️ ALERT: " + short(row.COINID) + " spent but NOT seen at safe — check for key-reuse loss", function () { next(); });
+                logMsg("error", "⚠️ ALERT: a collected stake was spent but NOT seen at your safe — check for key-reuse loss | coin:" + row.COINID + " | from:" + row.ADDRESS, function () { next(); });
               });
               return;
             }
             if (!res.ok && (tip - toInt(row.SWEEP_BLOCK) >= VERIFY_MAX)) {
               msql("UPDATE fc_sweep SET status='SWEPT', note='unverified', updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
                 if (notifyOn) { try { MDS.notify("Future Cash: a stake was spent but the node couldn't confirm it reached your safe address — please verify it arrived."); } catch (e) {} }
-                logMsg("warn", "Sweep " + short(row.COINID) + " spent but UNVERIFIED — please check it arrived", function () { next(); });
+                logMsg("warn", "Sweep spent but UNVERIFIED — please check it arrived | coin:" + row.COINID + " | from:" + row.ADDRESS, function () { next(); });
               });
               return;
             }
@@ -607,8 +624,8 @@ function reconcileSweeps(tip, safe, cb) {
           msql("UPDATE fc_sweep SET status='PENDING', updated=" + nowMs() + " WHERE coinid=" + q(row.COINID), function () {
             if (toInt(row.ATTEMPTS) === MAX_ATTEMPTS) {
               if (notifyOn) { try { MDS.notify("Future Cash: a sweep keeps failing — funds still on an exposed address. Is your vault unlocked?"); } catch (e) {} }
-              logMsg("error", "Sweep still failing after " + row.ATTEMPTS + " tries " + short(row.COINID), function () { next(); });
-            } else { logMsg("warn", "Sweep retry scheduled " + short(row.COINID), function () { next(); }); }
+              logMsg("error", "Sweep still failing after " + row.ATTEMPTS + " tries | coin:" + row.COINID + " | from:" + row.ADDRESS, function () { next(); });
+            } else { logMsg("warn", "Sweep retry scheduled | coin:" + row.COINID + " | from:" + row.ADDRESS, function () { next(); }); }
           });
         } else next();
       });
@@ -705,7 +722,7 @@ function setSafeAddress(addr, cb) {
         cfgSet("safe_address", addr, function () {
           cfgGet("safe_address", null, function (rb) {
             if (rb !== addr) { cb({ ok: false, error: "Write did NOT persist (keypair storage is failing on this node)." }); return; }
-            logMsg("info", "Safe address set to " + short(addr) + " (external)", function () { cb({ ok: true }); });
+            logMsg("info", "Safe address set (external) | address:" + addr, function () { cb({ ok: true }); });
           });
         });
       });
@@ -734,7 +751,7 @@ function getOrMintCleanAddr(cb) {
         if (!nmx || !validMx(nmx) || !nhex || !/^0x/i.test(nhex)) { cb({ ok: false, error: "Couldn't make a fresh address on this node." + (r && r.error ? " (" + r.error + ")" : "") }); return; }
         // Store mx+hex as ONE atomic blob so a concurrent mint can't pair addr A's hex with addr B's mx.
         cfgSet("clean_addr", JSON.stringify({ mx: nmx, hex: nhex }), function () {
-          logMsg("info", "Clean same-node destination = " + short(nmx), function () { cb({ ok: true, mx: nmx, hex: nhex }); });
+          logMsg("info", "Clean same-node destination set | address:" + nmx, function () { cb({ ok: true, mx: nmx, hex: nhex }); });
         });
       });
     });
@@ -765,7 +782,7 @@ function setSafeSameNode(cb) {
       cfgSet("safe_address", r.mx, function () {
         cfgGet("safe_address", null, function (rb) {
           if (rb !== r.mx) { cb({ ok: false, error: "Write did NOT persist (keypair storage failing)." }); return; }
-          logMsg("info", "Safe destination = fresh same-node address " + short(r.mx), function () { cb({ ok: true, address: r.mx }); });
+          logMsg("info", "Safe destination = a fresh same-node address | address:" + r.mx, function () { cb({ ok: true, address: r.mx }); });
         });
       });
     });
@@ -816,11 +833,11 @@ function sweepAddressToClean(reusedAddr, cb) {
             }
             lastErr = errMsg(err); failed++;
             if (/pending|READ mode/i.test(lastErr)) { bailed = true; cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
-            logMsg("warn", "Couldn't sweep coin " + short(c.coinid) + " (" + coinOutAmount(c) + " " + tokLabel(c.tokenid) + "): " + lastErr, function () { next(); });
+            logMsg("warn", "Couldn't sweep " + coinOutAmount(c) + " " + tokLabel(c.tokenid) + ": " + lastErr + " | coin:" + c.coinid + " | on:" + fromHex, function () { next(); });
           });
         }, function () {
           if (bailed) return;   // already reported the READ-mode bail
-          logMsg("info", "Swept " + swept + " coin(s) off reused " + short(fromHex) + " -> safe " + short(dest.mx) + (failed ? " (" + failed + " failed)" : ""), function () {
+          logMsg("info", "Swept " + swept + " coin(s) off a reused address" + (failed ? " (" + failed + " failed)" : "") + " | from:" + fromHex + " | to:" + dest.mx, function () {
             cb({ ok: swept > 0, swept: swept, failed: failed, dest: dest.mx, error: (swept === 0 ? (lastErr || "Nothing swept.") : null) });
           });
         });
@@ -885,7 +902,7 @@ function collectStakeNow(coinid, cb) {
                 return;
               }
               markWriteConfirmed(true, function () {
-                logMsg("info", "Manual collect posted: " + outAmt + " " + tokLabel(tok) + " | stake:" + short(coinid) + " | to:" + short(payout), function () {
+                logMsg("info", "Manual collect posted: " + outAmt + " " + tokLabel(tok) + " | stake:" + coinid + " | to:" + payout, function () {
                   cb({ ok: true, amount: outAmt, tokenid: tok });
                 });
               });
@@ -938,7 +955,7 @@ function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
       mcmd(cmd, function (res) {
         var arr = isArr(res) ? res : [res], r = arr[0];
         if (r && r.pending) { cb({ ok: false, error: "Future Cash doesn't work in READ mode — switch it to WRITE in MiniHub, then lock again." }); return; }
-        if (r && r.status) { logMsg("info", "Locked " + amount + " " + tokLabel(tok) + " → " + short(payoutHex) + " · matures block " + matBlock, function () { cb({ ok: true, matBlock: matBlock, payout: payoutHex, maturityMs: matMs }); }); }
+        if (r && r.status) { logMsg("info", "Locked " + amount + " " + tokLabel(tok) + " · matures block " + matBlock + " | to:" + payoutHex, function () { cb({ ok: true, matBlock: matBlock, payout: payoutHex, maturityMs: matMs }); }); }
         else { cb({ ok: false, error: (r && r.error) || "Send failed." }); }
       });
     });
@@ -1122,7 +1139,7 @@ function retireAddress(addr, cb) {
           if (!nr || !nr.status) { cb({ ok: false, error: (nr && nr.error) || "Retire command failed." }); return; }
           scriptRowFor(addrHex, function (v) {
             if (v && v.default === true) { cb({ ok: false, error: "Retire didn't take effect — the address is still a default." }); return; }
-            logMsg("info", "Retired reused default " + short(addrHex) + " — off the change rotation, kept watch-only", function () { cb({ ok: true }); });
+            logMsg("info", "Retired a reused default address — off the change rotation, kept watch-only | address:" + addrHex, function () { cb({ ok: true }); });
           });
         });
       });

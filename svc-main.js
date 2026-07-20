@@ -7,7 +7,10 @@
 
 function init() {
   ensureTables(function () {
-    ensureScriptRegistered(function () {
+    // UNCONDITIONAL re-register on every boot — same as classic 2.7.1. Never gate this on the
+    // cached address: the cache can survive a node restore that dropped the script, and without
+    // the script a collect builds an invalid transaction that the chain silently rejects.
+    registerFcScript(function () {
       logMsg("info", "Future Cash guardian started", function () {
         mcmd("block", function (b) {
           var tip = b && b.response && parseInt(b.response.block, 10);

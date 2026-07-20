@@ -36,6 +36,9 @@ function boot() {
   storageSelfTest(function (ok) { if (!ok) toast("Warning: this node's keypair storage isn't persisting — settings may not save.", true); });
   MDS.cmd("block", function (b) { TIP = (b && b.response && parseInt(b.response.block, 10)) || 0; });
   setTab("guardian");
+  // Re-assert the contract script on every page load too — classic 2.7.1 does this from the page,
+  // and it means simply opening the app repairs a node whose script went missing.
+  registerFcScript(function () {});
   refresh();
   runAudit(true);           // audit on launch, as the user asked
   renderRecover();          // surface any coins stuck on retired addresses
