@@ -720,14 +720,22 @@ function getOrMintCleanAddr(cb) {
   cfgGet("clean_addr", null, function (raw) {
     var blob = null; try { blob = raw ? JSON.parse(raw) : null; } catch (e) { blob = null; }
     if (blob && blob.mx && blob.hex && validMx(blob.mx) && /^0x/i.test(blob.hex)) { cb({ ok: true, mx: blob.mx, hex: blob.hex }); return; }
-    mcmd("newaddress", function (r) {
-      if (r && r.pending) { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
-      var resp = r && r.response;
-      var nmx = resp && resp.miniaddress, nhex = resp && resp.address;
-      if (!nmx || !validMx(nmx) || !nhex || !/^0x/i.test(nhex)) { cb({ ok: false, error: "Couldn't mint a fresh address on this node." }); return; }
-      // Store mx+hex as ONE atomic blob so a concurrent mint can't pair addr A's hex with addr B's mx.
-      cfgSet("clean_addr", JSON.stringify({ mx: nmx, hex: nhex }), function () {
-        logMsg("info", "Clean same-node destination = " + short(nmx), function () { cb({ ok: true, mx: nmx, hex: nhex }); });
+    // Minting CREATES a key pair, which a locked vault (private keys wiped or password-locked)
+    // cannot do — `newaddress` just fails. Check first so the user gets the real reason and a fix
+    // instead of a dead-end "couldn't mint". Only paid when we actually need to mint.
+    vaultLocked(function (locked) {
+      if (locked) { cb({ ok: false, error: "Your node's keys are locked, so it can't make a new address. Unlock your node (Vault), then try again." }); return; }
+      mcmd("newaddress", function (r) {
+        if (r && r.pending) { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
+        var resp = r && r.response;
+        var nmx = resp && resp.miniaddress, nhex = resp && resp.address;
+        // Surface the node's own error — swallowing it made a locked vault, a permissions hold and a
+        // malformed response all look identical, which is why this took a terminal session to find.
+        if (!nmx || !validMx(nmx) || !nhex || !/^0x/i.test(nhex)) { cb({ ok: false, error: "Couldn't make a fresh address on this node." + (r && r.error ? " (" + r.error + ")" : "") }); return; }
+        // Store mx+hex as ONE atomic blob so a concurrent mint can't pair addr A's hex with addr B's mx.
+        cfgSet("clean_addr", JSON.stringify({ mx: nmx, hex: nhex }), function () {
+          logMsg("info", "Clean same-node destination = " + short(nmx), function () { cb({ ok: true, mx: nmx, hex: nhex }); });
+        });
       });
     });
   });
