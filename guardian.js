@@ -10,9 +10,9 @@
  *   - index.html — via <script src="guardian.js">; ui.js calls these callback APIs.
  *
  * WHAT IT DOES (the WOTS-safe FutureCash):
- *   Collecting a matured FutureCash coin needs NO signature (the script authorises any collector
- *   and VERIFYOUT forces the funds to the pre-committed payout address, state port 2). So COLLECT
- *   is always WOTS-safe. The danger is only that the funds then sit on a payout address whose WOTS
+ *   A collect is pinned by the contract: VERIFYOUT forces the funds to the pre-committed payout
+ *   address held in state port 2, so a collect can only ever pay that address. COLLECT is therefore
+ *   always WOTS-safe. The danger is only that the funds then sit on a payout address whose WOTS
  *   leaf key was REUSED (signed >=2 times => no longer safe). This guardian:
  *     - audits the node's keys (the UI page runs the KeyUses audit and writes the at-risk address
  *       set to keypair `atrisk_addrs`);
@@ -367,9 +367,11 @@ function getFcScanAddresses(cb) {
 //     (rescueEnabled + a usable safe address + unlocked vault) — then the coin is swept. Deferred
 //     otherwise so funds never sit on the exposed key with no sweep behind them.
 //   - SAFE payout AND a FRESH successful audit: bare-collect (lands safely, no sweep) if opted in.
-//   - SAFE-classified but audit STALE/failed (can't trust it): treat as UNKNOWN — never bare-collect;
-//     if rescue can follow, sweep it (fail-safe); else leave it for the next fresh audit.
-// Collecting never signs (contract-authorised); the sweep is the only signature.
+//   - SAFE-classified but audit STALE/failed (can't trust it): LEAVE IT. An uncollected coin sits in
+//     the contract, where it is not at risk at all — collecting is what moves funds ONTO the payout
+//     address. So waiting for a fresh audit is strictly safer (and cheaper) than sweeping it to the
+//     safe "just in case", which relocated fine funds off-node and burned a tx.
+// A collect spends no key of ours (the contract pins the destination); the sweep is the only signature.
 function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, cb) {
   msql("SELECT * FROM fc_collect WHERE status='DETECTED'", function (r) {
     var rows = (r && r.rows) || [];
@@ -386,9 +388,9 @@ function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSwee
       var matured = (s1 != null && tip >= s1) || (s4 != null && created != null && (tip - created) >= s4);
       if (!matured) { next(); return; }
       var atRisk = toInt(row.AT_RISK) === 1;
-      // Decide: bare-collect (safe), collect-to-sweep (at-risk / unknown), or defer.
+      // Decide: bare-collect (safe), collect-to-sweep (at-risk only), or defer.
       var bareCollectSafe = (!atRisk && auditFresh && autoCollectSafe);
-      var collectToSweep = (atRisk || (!atRisk && !auditFresh)) && rescueEnabled && canSweep;
+      var collectToSweep = atRisk && rescueEnabled && canSweep;
       if (!bareCollectSafe && !collectToSweep) { next(); return; }   // can't act safely yet — leave DETECTED
       var postedStatus = bareCollectSafe ? "COLLECT_POSTED_SAFE" : "COLLECT_POSTED";
       msql("UPDATE fc_collect SET status='" + postedStatus + "', collect_block=" + toInt(tip) + ", attempts=attempts+1, updated=" + nowMs() + " WHERE fc_coinid=" + q(row.FC_COINID), function () {
@@ -561,7 +563,11 @@ function outputArrivedAtSafe(safe, row, cb) {
 }
 
 function reconcileSweeps(tip, safe, cb) {
-  var canVerify = safe && validMx(safe);
+  // Only SAMENODE safes can be verified. setSafeAddress REQUIRES an external safe to be an address
+  // this node does not track, so `coins address:<external safe>` is always empty — which the check
+  // below would read as "verified absent" and alarm the user that a perfectly good sweep was stolen.
+  // No verification ability is not the same as evidence of loss.
+  var canVerify = safe && validMx(safe) && g_safeMode === "samenode";
   msql("SELECT * FROM fc_sweep WHERE status='SWEEP_POSTED'", function (r) {
     var rows = (r && r.rows) || [];
     eachSeries(rows, function (row, idx, next) {
@@ -886,15 +892,17 @@ function collectStakeNow(coinid, cb) {
 // Write the at-risk address set (called by the page after it runs the KeyUses audit).
 function setAtRiskAddrs(addrArray, cb) {
   var arr = isArr(addrArray) ? addrArray : [];
+  // NOTE: audit_at is deliberately NOT stamped here. The caller writes audit_ok first and audit_at
+  // LAST, so freshness can never outrun the ok/partial verdict. Stamping it here reopened a window
+  // where audit_at was fresh while audit_ok still held the PREVIOUS run's value — a partial audit
+  // then read as fresh-and-complete and could license a bare-collect onto a reused address.
   cfgSet("atrisk_addrs", JSON.stringify(arr), function () {
-    cfgSet("audit_at", "" + nowMs(), function () {
-      // Log ONLY when the at-risk count changes — the page re-audits every ~90s, so logging every run
-      // floods the Activity pane and buries the real actions.
-      cfgGet("audit_logged_n", "-1", function (prev) {
-        if (String(arr.length) === String(prev)) { if (cb) cb({ ok: true }); return; }
-        cfgSet("audit_logged_n", "" + arr.length, function () {
-          logMsg("info", "Audit: " + arr.length + " at-risk address(es)", function () { if (cb) cb({ ok: true }); });
-        });
+    // Log ONLY when the at-risk count changes — the page re-audits every ~90s, so logging every run
+    // floods the Activity pane and buries the real actions.
+    cfgGet("audit_logged_n", "-1", function (prev) {
+      if (String(arr.length) === String(prev)) { if (cb) cb({ ok: true }); return; }
+      cfgSet("audit_logged_n", "" + arr.length, function () {
+        logMsg("info", "Audit: " + arr.length + " at-risk address(es)", function () { if (cb) cb({ ok: true }); });
       });
     });
   });

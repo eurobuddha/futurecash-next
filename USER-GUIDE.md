@@ -130,4 +130,4 @@ No. It only clears the Activity log and status display. Your coins and locks liv
 
 ---
 
-*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.1.18*
+*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.1.19*

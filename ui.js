@@ -282,14 +282,24 @@ function renderDash(s) {
   var auditUsable = !!(LAST_AUDIT && LAST_AUDIT.full);
   var html = '';
   var safeAction = '';
-  if (safeN) {
-    if (s.autoCollectSafe) safeAction = '<span class="pill ok">auto-collecting</span> <button class="btn ghost" onclick="toggleSafe(false)">Stop</button>';
-    else if (auditUsable) safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Collect ' + fmtAmt(safeA) + ' MINIMA safely</button> <button class="btn ghost" onclick="collectAllSafeNow()">Collect all now</button>';
-    else safeAction = '<span class="pill warn">run a full audit to enable safe collect</span>';
+  // The auto-collect switch is offered even when nothing has matured yet. Previously it lived inside
+  // `if (safeN)`, so a clean node had no route to arm the daemon up front — the switch only appeared
+  // once money was already sitting there waiting.
+  var safeDetail = safeN
+    ? (fmtAmt(safeA) + " MINIMA in " + safeN + " matured stake" + (safeN === 1 ? "" : "s") + " on clean addresses.")
+    : "No safe matured stakes right now.";
+  if (s.autoCollectSafe) {
+    safeDetail += " Auto-collect is <b>on</b> — matured stakes are collected to your own address whenever Future Cash is open. There's no rush: until then they stay safely locked away.";
+    safeAction = '<span class="pill ok">auto-collect ON</span> <button class="btn ghost" onclick="toggleSafe(false)">Turn off</button>';
+    if (safeN) safeAction += ' <button class="btn ghost" onclick="collectAllSafeNow()">Collect all now</button>';
+  } else if (auditUsable) {
+    safeDetail += " Turn on auto-collect and Future Cash will gather up your matured stakes to your own address each time you open it — no buttons to hunt for.";
+    safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Turn on auto-collect</button>';
+    if (safeN) safeAction += ' <button class="btn ghost" onclick="collectAllSafeNow()">Collect ' + fmtAmt(safeA) + ' now</button>';
+  } else {
+    safeAction = '<span class="pill warn">run a full audit to enable auto-collect</span>';
   }
-  html += card("safe", "Ready to collect — SAFE",
-    (safeN ? (fmtAmt(safeA) + " MINIMA in " + safeN + " matured stake" + (safeN === 1 ? "" : "s") + " on clean addresses.") : "No safe matured stakes right now."),
-    safeAction);
+  html += card("safe", "Ready to collect — SAFE", safeDetail, safeAction);
 
   // At-risk ready card
   var pendRiskN = c.pendRiskN || 0, pendRiskA = c.pendRiskA || 0, pendSoonest = c.pendRiskSoonest || 0, curTip = c.lastTip || TIP;
