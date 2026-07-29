@@ -7,16 +7,23 @@
 
 function init() {
   ensureTables(function () {
-    // UNCONDITIONAL re-register on every boot — same as classic 2.7.1. Never gate this on the
-    // cached address: the cache can survive a node restore that dropped the script, and without
-    // the script a collect builds an invalid transaction that the chain silently rejects.
-    registerFcScript(function () {
-      logMsg("info", "Future Cash guardian started", function () {
-        mcmd("block", function (b) {
-          var tip = b && b.response && parseInt(b.response.block, 10);
-          if (tip) reconcile(tip);   // startup kick — resume in-flight work promptly
+    // Re-assert the contract script on every boot. Never gate this on the cached address: the cache
+    // can survive a node restore that dropped the script, and without the script a collect builds an
+    // invalid transaction that the chain silently rejects. registerFcScript checks the node's script
+    // table first and only writes it when genuinely absent.
+    registerFcScript(function (addr) {
+      // Chain the two logs — logMsg is a read-modify-write on the shared fc_log, so firing both at
+      // once would lose one of them.
+      function started() {
+        logMsg("info", "Future Cash guardian started", function () {
+          mcmd("block", function (b) {
+            var tip = b && b.response && parseInt(b.response.block, 10);
+            if (tip) reconcile(tip);   // startup kick — resume in-flight work promptly
+          });
         });
-      });
+      }
+      if (!addr) logMsg("error", "FutureCash contract script MISSING and could not be registered — collects will fail until this is fixed.", started);
+      else started();
     });
   });
 }

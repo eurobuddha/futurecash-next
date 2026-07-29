@@ -36,9 +36,12 @@ function boot() {
   storageSelfTest(function (ok) { if (!ok) toast("Warning: this node's keypair storage isn't persisting — settings may not save.", true); });
   MDS.cmd("block", function (b) { TIP = (b && b.response && parseInt(b.response.block, 10)) || 0; });
   setTab("guardian");
-  // Re-assert the contract script on every page load too — classic 2.7.1 does this from the page,
-  // and it means simply opening the app repairs a node whose script went missing.
-  registerFcScript(function () {});
+  // Re-assert the contract script on every page load too, so simply opening the app repairs a node
+  // whose script went missing. Never swallow the result: a repair that fails silently is the same
+  // class of bug as the missing script itself.
+  registerFcScript(function (addr) {
+    if (!addr) logMsg("warn", "Couldn't confirm the FutureCash contract script on this node — collecting a matured stake may fail. Reopen the app, or check the node is reachable.", function () {});
+  });
   refresh();
   runAudit(true);           // audit on launch, as the user asked
   renderRecover();          // surface any coins stuck on retired addresses

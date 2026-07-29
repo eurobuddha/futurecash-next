@@ -35,6 +35,9 @@ var VERIFY_MAX          = 30;  // if the safe lookup stays unreliable this long,
 var MIN_DEFAULTS_KEEP   = 8;   // never retire so many default addresses that the node's change pool
                                // (Wallet.getDefaultAddress = a random pick) could hit zero and throw,
                                // breaking every change-making txn. Restart refills the pool to 64.
+var LOG_MSG_MAX         = 300; // Activity-log line cap. It clips the TAIL, so any line that carries both
+                               // a full coinid/address and an unbounded node error must put the ids
+                               // FIRST — otherwise a long error truncates away the pasteable value.
 var AUDIT_FRESH_MS      = 30 * 60000; // a SAFE bare-collect requires a successful audit no older than this.
                                // Older/failed/never-run => the payout can't be TRUSTED safe, so we never
                                // bare-collect onto it; if rescue is configured we sweep it (fail-safe), else wait.
@@ -134,7 +137,7 @@ function logMsg(level, msg, cb) {
   cfgGet("fc_log", "[]", function (raw) {
     var arr = []; try { arr = JSON.parse(raw); } catch (e) { arr = []; }
     if (!isArr(arr)) arr = [];
-    arr.unshift({ ts: nowMs(), level: level, msg: String(msg).slice(0, 300) });
+    arr.unshift({ ts: nowMs(), level: level, msg: String(msg).slice(0, LOG_MSG_MAX) });
     if (arr.length > 80) arr = arr.slice(0, 80);
     cfgSet("fc_log", JSON.stringify(arr), function () { if (cb) cb(); });
   });
@@ -208,40 +211,92 @@ function ensureTables(cb) {
 }
 function cleanScript(s) { return String(s || "").replace(/\s+/g, " ").trim(); }
 
-// Address lookup ONLY — assumes the script is already registered. Callers on the hot path (every
-// reconcile) use this; registration itself is asserted at boot by registerFcScript, exactly as
-// classic 2.7.1 does. See registerFcScript for why that assertion must be unconditional.
-function ensureScriptRegistered(cb) {
+// The contract address for the hot path (every reconcile): answered from the cache when we have
+// one, otherwise resolved (and registered if genuinely absent) via registerFcScript. The cache is
+// only ever trusted for the ADDRESS — never as evidence the script is still in the node's table.
+// That assertion is registerFcScript's job and it runs at every boot.
+function fcScriptAddress(cb) {
   cfgGet("script_address", null, function (cached) {
     if (cached) { cb(cached); return; }
     registerFcScript(cb);
   });
 }
-// Assert the contract script exists in THIS node's script table. Call this UNCONDITIONALLY at every
-// boot — never gated on a cache. Classic Future Cash 2.7.1 does exactly this (AppContext.tsx, on
-// "inited") and cannot get stuck as a result; `newscript` is idempotent, so re-registering an
-// existing script is a harmless no-op returning the same address.
+// Assert the contract script exists in THIS node's script table. Call this at every boot — never
+// gated on the cached address. The cache lives in MDS keypair storage and the script lives in the
+// node DB, so a node restored, re-synced or rebuilt keeps the cache and loses the script. Detection
+// still worked (KNOWN_FC_ADDRESSES is hardcoded) and locking still worked (a send needs no script),
+// so the gap only appeared at SPEND time: txnbasics attached no script, txnpost returned
+// status:true, the chain rejected the transaction, and the collect retried forever in silence.
 //
-// We previously skipped it whenever `script_address` was cached. But the cache lives in MDS keypair
-// storage and the script lives in the node DB — a node restored, re-synced or rebuilt keeps the
-// cache and loses the script. Detection still worked (KNOWN_FC_ADDRESSES is hardcoded) and locking
-// still worked (a send needs no script), so the gap only appeared at SPEND time: txnbasics attached
-// no script, txnpost returned status:true, the chain rejected the transaction, and the collect
-// retried forever in silence. One saved command per boot is not worth unspendable stakes.
+// We ASK THE NODE first and only run `newscript` when the script is really missing. `newscript` is
+// NOT an idempotent no-op — core's newscript.java does wallet.removeScript() then wallet.addScript()
+// as two separate synchronized calls, so re-registering an existing script briefly leaves the table
+// with NO FutureCash script. The guardian posts collects concurrently on every NEWBLOCK, so a
+// txnbasics landing in that window would attach no script — reproducing the exact bug this repair
+// exists to fix. (Classic 2.7.1 re-registers blindly and gets away with it only because it has no
+// background service.) Checking first keeps the table untouched on every healthy boot.
+//
+// The check is an ADDRESS lookup, not a script-text comparison. `clean:true` means the node stores
+// the script as core's Contract.cleanScript re-emits it — a full re-tokenise with its own spacing
+// and hex-case rules, NOT the whitespace collapse our cleanScript() does. Comparing text would
+// therefore risk a false "missing" on every boot, putting us right back in the delete/re-add window.
+// An address is exact, and the cached one came from the node itself. Text matching survives only as
+// the first-run fallback, where a false miss just means one harmless newscript on an empty table.
+//
+// TRACKALL MUST STAY FALSE. Classic registers the identical script with trackall:false
+// (maximize/futurecash_src/AppContext.tsx). Core keeps a coin (TxPoWTreeNode.checkRelevant) if its
+// ADDRESS is tracked OR one of its STATE VARIABLES is a tracked address/key. The contract address is
+// shared by every FutureCash and Maximize user alive, so tracking it makes EVERY stake on the chain
+// relevant to this node — thousands of strangers' coins imported, rescanned every block, and one
+// ownership-check bug away from being collected with the user's own burn. With trackall:false the
+// address is not tracked, and a stake is kept only because state port 2 (its payout) is one of OUR
+// addresses — which core tracks for us (Wallet.createNewKey adds them with track=true). That is
+// exactly "my stakes only", and it is why classic cannot reach this state.
 function registerFcScript(cb) {
-  mcmd('newscript trackall:true clean:true script:"' + FCSCRIPT + '"', function (nr) {
-    var addr = (nr && nr.response && nr.response.address) ? nr.response.address : null;
-    function done(a) {
-      if (a) { cfgSet("script_address", a, function () { logMsg("info", "FutureCash script address | address:" + a, function () { cb(a); }); }); }
-      else cb(null);
+  function cacheAndDone(a) {
+    if (!a) { cb(null); return; }
+    cfgGet("script_address", null, function (prev) {
+      cfgSet("script_address", a, function () {
+        if (prev === a) { cb(a); return; }   // already known — don't spend a log slot saying so
+        logMsg("info", "FutureCash script address | address:" + a, function () { cb(a); });
+      });
+    });
+  }
+  // The ONLY path that writes the script table.
+  function registerNow() {
+    mcmd('newscript trackall:false clean:true script:"' + FCSCRIPT + '"', function (nr) {
+      cacheAndDone((nr && nr.response && nr.response.address) ? nr.response.address : null);
+    });
+  }
+  cfgGet("script_address", null, function (cached) {
+    if (cached) {
+      // A missing script is NOT an empty result: core's scripts.java throws "Script with that
+      // address not found", so the lookup comes back status:false and scriptRowFor yields null.
+      // Any other failure yields null too, which just costs one extra newscript — the right bias.
+      scriptRowFor(cached, function (row) {
+        // track=true is the 3.1.20-and-earlier registration, and it is a BUG (see TRACKALL above).
+        // Repair it: newscript replaces the row, flipping the flag.
+        if (row && row.track === true) {
+          logMsg("warn", "Repairing contract registration — this node was tracking every FutureCash/Maximize stake on the chain, not just yours", function () { registerNow(); });
+          return;
+        }
+        if (row) { cb(cached); return; }   // present and correctly scoped — touch nothing, log nothing
+        registerNow();                     // cache survived a node restore that dropped the script
+      });
+      return;
     }
-    if (addr) { done(addr); return; }
+    // No cached address yet: the script may still be registered from an earlier install, so look for
+    // it by text before adding one. A row left over from 3.1.20 carries track=true and needs the same
+    // repair as the cached path.
     mcmd("scripts", function (sr) {
       var arr = (sr && isArr(sr.response)) ? sr.response : [];
       for (var i = 0; i < arr.length; i++) {
-        if (arr[i] && cleanScript(arr[i].script) === cleanScript(FCSCRIPT)) { addr = arr[i].address; break; }
+        if (arr[i] && cleanScript(arr[i].script) === cleanScript(FCSCRIPT)) {
+          if (arr[i].track === true) { registerNow(); return; }
+          cacheAndDone(arr[i].address); return;
+        }
       }
-      done(addr);
+      registerNow();
     });
   });
 }
@@ -255,8 +310,7 @@ function getAddressSets(cb) {
       if (!s) continue;
       if (s.address) allTracked[s.address.toLowerCase()] = true;
       if (s.miniaddress) allTracked[s.miniaddress] = true;
-      var signable = s.default || s.publickey || (s.script && /SIGNEDBY/i.test(s.script) && !/VERIFYOUT/i.test(s.script));
-      if (signable) {
+      if (hasOwnKey(s)) {
         if (s.address) ownDefault[canonAddr(s.address)] = true;
         if (s.miniaddress) ownDefault[canonAddr(s.miniaddress)] = true;
       }
@@ -264,14 +318,27 @@ function getAddressSets(cb) {
     cb({ ownDefault: ownDefault, allTracked: allTracked });
   });
 }
+// Do WE hold the key for this script row — i.e. is it an address of ours rather than a contract?
+//
+// This must NOT be written as `s.default || s.publickey || ...`. Every custom script row carries the
+// literal STRING "0x00" as its publickey (newscript.java passes it to wallet.addScript, ScriptRow
+// .toJSON emits it), and "0x00" is truthy in JavaScript. That made every contract the node tracks —
+// the FutureCash/Maximize contract itself, core's MULTISIG base, any contract another MiniDapp
+// registered here — read as an address we own, so any chain-wide stake paying out to one of them
+// passed the ownership gate and got collected with this user's burn. It also made the trailing
+// `SIGNEDBY && !VERIFYOUT` clause dead code, since publickey short-circuited it every time.
+function hasOwnKey(s) {
+  if (!s) return false;
+  if (s.default === true) return true;
+  return !!(s.publickey && s.publickey !== "0x00");
+}
 function ownsAddress(ownObj, addr) { if (!addr) return false; return ownObj[canonAddr(addr)] === true; }
 
 function addressIsLocal(addr, cb) {
   mcmd("scripts address:" + addr, function (r) {
     var arr = (r && isArr(r.response)) ? r.response : ((r && r.response && r.response.address) ? [r.response] : []);
     for (var i = 0; i < arr.length; i++) {
-      var s = arr[i];
-      if (s && (s.default === true || s.publickey || (s.script && /SIGNEDBY/i.test(s.script) && !/VERIFYOUT/i.test(s.script)))) { cb(true); return; }
+      if (hasOwnKey(arr[i])) { cb(true); return; }   // same "0x00" truthiness trap — see hasOwnKey
     }
     cb(false);
   });
@@ -308,13 +375,16 @@ function buildAndPost(id, steps, cb) {
   step();
 }
 function markWriteConfirmed(isWrite, cb) { cfgSet("write_confirmed", isWrite ? "1" : "0", cb); }
-function handlePostError(e, what, idshort, cb) {
+// idPart is a full-value detail segment, e.g. "stake:0x…". It goes BEFORE the node's error text:
+// logMsg clips the whole line at LOG_MSG_MAX, and an unbounded node error must never be what pushes
+// the coinid out of the Activity log — that id is the one thing worth pasting from a failed post.
+function handlePostError(e, what, idPart, cb) {
   var msg = errMsg(e);
   if (/pending|READ mode/i.test(msg)) {
     markWriteConfirmed(false, function () {
-      logMsg("error", what + " is stuck as a PENDING request — Future Cash can't act unattended in READ mode. Switch it to WRITE in MiniHub.", function () { if (cb) cb(); });
+      logMsg("error", what + " is stuck as a PENDING request — Future Cash can't act unattended in READ mode. Switch it to WRITE in MiniHub. | " + idPart, function () { if (cb) cb(); });
     });
-  } else { logMsg("error", what + " post failed " + idshort + ": " + msg, function () { if (cb) cb(); }); }
+  } else { logMsg("error", what + " post failed | " + idPart + " — " + msg, function () { if (cb) cb(); }); }
 }
 
 /* ----- DETECT ----- */
@@ -369,7 +439,7 @@ function detectFutureCash(tip, ownObj, fcAddrList, cb) {
 }
 
 function getFcScanAddresses(cb) {
-  ensureScriptRegistered(function (derived) {
+  fcScriptAddress(function (derived) {
     var list = [], seen = {};
     function add(a) { if (a) { var k = String(a).toLowerCase(); if (!seen[k]) { seen[k] = true; list.push(a); } } }
     add(derived);
@@ -389,10 +459,17 @@ function getFcScanAddresses(cb) {
 //     address. So waiting for a fresh audit is strictly safer (and cheaper) than sweeping it to the
 //     safe "just in case", which relocated fine funds off-node and burned a tx.
 // A collect spends no key of ours (the contract pins the destination); the sweep is the only signature.
-function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, cb) {
+function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, ownDefault, cb) {
   msql("SELECT * FROM fc_collect WHERE status='DETECTED'", function (r) {
     var rows = (r && r.rows) || [];
     eachSeries(rows, function (row, idx, next) {
+      // Ownership is re-checked HERE, not just at detect time. Detection filters what goes IN, but a
+      // row already in the table would otherwise stay actionable forever — and 3.1.20 and earlier
+      // admitted stakes that were never ours (see hasOwnKey). Never post for a payout we don't own.
+      if (!ownsAddress(ownDefault, row.PAYOUT_ADDRESS)) {
+        msql("DELETE FROM fc_collect WHERE fc_coinid=" + q(row.FC_COINID), function () { next(); });
+        return;
+      }
       var coin = g_fcCoins[row.FC_COINID];
       if (!coin) {
         coinIsUnspent(row.FC_COINID, function (unspent) {
@@ -423,7 +500,7 @@ function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSwee
               if (notifyOn) { try { MDS.notify("Future Cash: collecting matured " + row.OUT_AMOUNT + " " + tokLabel(row.TOKENID) + (bareCollectSafe ? "" : " — will sweep to safe")); } catch (e) {} }
               logMsg("info", "Collecting " + row.OUT_AMOUNT + " " + tokLabel(row.TOKENID) + (bareCollectSafe ? " [safe]" : " [rescue]") + " | stake:" + row.FC_COINID + " | to:" + row.PAYOUT_ADDRESS, function () { next(); });
             });
-          } else { handlePostError(err, "Collect", short(row.FC_COINID), function () { next(); }); }
+          } else { handlePostError(err, "Collect", "stake:" + row.FC_COINID + " | to:" + row.PAYOUT_ADDRESS, function () { next(); }); }
         });
       });
     }, function () { cb(); });
@@ -544,7 +621,7 @@ function sweepPending(tip, safe, cb) {
             if (!err) { markWriteConfirmed(true, function () { logMsg("info", "Sweeping " + row.AMOUNT + " " + tokLabel(row.TOKENID) + " | coin:" + row.COINID + " | from:" + row.ADDRESS + " | to:" + safe, function () { next(); }); }); }
             else {
               if (looksLikeVaultLockError(errMsg(err))) { g_vaultLocked = true; }
-              handlePostError(err, "Sweep", short(row.COINID), function () { next(); });
+              handlePostError(err, "Sweep", "coin:" + row.COINID + " | from:" + row.ADDRESS, function () { next(); });
             }
           });
         });
@@ -642,6 +719,31 @@ function isSafeUsable(safe, forbiddenObj) {
   return true;
 }
 
+// ONE-TIME purge of work rows that only ever got in because of the pre-3.1.21 ownership check
+// (see hasOwnKey). Those rows point at stakes that were never this user's — on a node that ran
+// 3.1.20 with auto-collect on, the guardian was posting collects for them. Runs once per install.
+function purgeForeignRows(cb) {
+  cfgGet("purge_foreign_done", null, function (done) {
+    if (done === "1") { cb(); return; }
+    getAddressSets(function (sets) {
+      msql("SELECT fc_coinid,payout_address FROM fc_collect", function (r) {
+        var rows = (r && r.rows) || [], drop = [];
+        for (var i = 0; i < rows.length; i++) {
+          if (!ownsAddress(sets.ownDefault, rows[i].PAYOUT_ADDRESS)) drop.push(rows[i].FC_COINID);
+        }
+        eachSeries(drop, function (id, idx, next) {
+          msql("DELETE FROM fc_collect WHERE fc_coinid=" + q(id), function () { next(); });
+        }, function () {
+          cfgSet("purge_foreign_done", "1", function () {
+            if (!drop.length) { cb(); return; }
+            logMsg("warn", "Removed " + drop.length + " stake(s) that were never yours — an older version mistook contract addresses for your own and could collect other people's stakes", function () { cb(); });
+          });
+        });
+      });
+    });
+  });
+}
+
 /* ----- Reconcile pass ----- */
 function reconcile(tip) {
   if (g_busy && (nowMs() - g_busyAt) < 120000) return;
@@ -652,6 +754,7 @@ function reconcile(tip) {
     ensureTables(function () {
       g_tablesReady = true;
       maybeHandleReset(function () {
+        purgeForeignRows(function () {
         loadAtRisk(function () {
           cfgGet("notify", "1", function (nv) {
             notifyOn = (nv === "1");
@@ -672,7 +775,7 @@ function reconcile(tip) {
                             var auditFresh = (aok === "1") && ((nowMs() - toInt(aat)) < AUDIT_FRESH_MS);
                             var safeUsable = safe && isSafeUsable(safe, sets.allTracked);
                             function proceed(canSweep) {
-                              collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, function () {
+                              collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, sets.ownDefault, function () {
                                 reconcileCollects(tip, function () {
                                   detectCollectedForSweep(tip, function () {
                                     function afterStranded() {
@@ -703,6 +806,7 @@ function reconcile(tip) {
               });
             });
           });
+        });
         });
       });
     });
@@ -833,7 +937,7 @@ function sweepAddressToClean(reusedAddr, cb) {
             }
             lastErr = errMsg(err); failed++;
             if (/pending|READ mode/i.test(lastErr)) { bailed = true; cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); return; }
-            logMsg("warn", "Couldn't sweep " + coinOutAmount(c) + " " + tokLabel(c.tokenid) + ": " + lastErr + " | coin:" + c.coinid + " | on:" + fromHex, function () { next(); });
+            logMsg("warn", "Couldn't sweep " + coinOutAmount(c) + " " + tokLabel(c.tokenid) + " | coin:" + c.coinid + " | on:" + fromHex + " — " + lastErr, function () { next(); });
           });
         }, function () {
           if (bailed) return;   // already reported the READ-mode bail
@@ -879,7 +983,12 @@ function collectStakeNow(coinid, cb) {
       var matured = (s1 != null && tip >= s1) || (s4 != null && created != null && (tip - created) >= s4);
       if (!matured) { cb({ ok: false, error: "Not matured yet — unlocks at block " + s1 + " (now " + tip + ")." }); return; }
       var payout = getState(coin, 2), outAmt = coinOutAmount(coin), tok = coin.tokenid;
-      loadAtRisk(function () {
+      // OWNERSHIP FIRST. This takes a coinid straight from the page, so it must make the same check
+      // the engine makes — a stake that doesn't pay out to us is not ours to collect, however it got
+      // in front of the user.
+      getAddressSets(function (sets) {
+        if (!ownsAddress(sets.ownDefault, payout)) { cb({ ok: false, error: "That stake doesn't pay out to this node — it isn't yours to collect." }); return; }
+        loadAtRisk(function () {
         if (isAtRisk(payout)) { cb({ ok: false, error: "This stake pays out to an at-risk address — the Guardian rescues it with collect + sweep instead. Set up rescue on the Guardian tab." }); return; }
         cfgGet("audit_ok", "0", function (okv) {
           cfgGet("audit_at", "0", function (atv) {
@@ -908,6 +1017,7 @@ function collectStakeNow(coinid, cb) {
               });
             });
           });
+        });
         });
       });
     });
@@ -943,7 +1053,7 @@ function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
   if (!/^0x[0-9a-fA-F]{2,}$/.test(String(payoutHex || ""))) { cb({ ok: false, error: "Payout address unresolved." }); return; }
   var tok = tokenid || "0x00";
   var matMs = (maturityMs && Number(maturityMs) > 0) ? Math.floor(Number(maturityMs)) : (nowMs() + blk * 50000);
-  ensureScriptRegistered(function (contract) {
+  fcScriptAddress(function (contract) {
     if (!contract) { cb({ ok: false, error: "Could not register the FutureCash contract." }); return; }
     mcmd("block", function (b) {
       var tip = b && b.response && parseInt(b.response.block, 10);
