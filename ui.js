@@ -22,9 +22,28 @@ function maturesInText(block, tip) {
   return "in ~" + when + " (block " + block + ")";
 }
 
-var LAST_AUDIT_MS = 0;
-var AUDIT_MIN_GAP = 90000;   // re-audit at most this often on NEWBLOCK (keeps the at-risk set fresh so
-                             // the service's safe-collect gate stays valid without hammering the API)
+/* ---------- Audit scheduling ----------
+ * Until 3.1.21 this re-audited on every NEWBLOCK behind a 90s floor. Blocks are ~50s, so every open
+ * app hit BOTH endpoints every ~90-100s — while the only consumer, the guardian's safe-collect gate,
+ * needs a verdict no older than AUDIT_FRESH_MS (30 min). That was ~20x more traffic than the gate
+ * required, from every open app, and is the most likely cause of the audit-service timeouts users
+ * reported. We now refresh on a clock instead: once the verdict is nearing expiry, on launch when it
+ * is already stale, and whenever the user presses Re-audit. */
+var AUDIT_REFRESH_MS = 20 * 60000;  // refresh once the current verdict is this old (gate expires at 30)
+var AUDIT_FAIL_GAP   =  5 * 60000;  // ...but after a failure, retry sooner than a full refresh cycle
+var AUDIT_NEXT_MS    = 0;           // epoch ms before which a non-forced runAudit() is a no-op
+var AUDIT_IN_FLIGHT  = false;       // guards re-entry: a stalled request must not let a second pile up
+var AUDIT_START_MS   = 0;           // ...but see AUDIT_STUCK_MS — the guard must not become permanent
+var AUDIT_STUCK_MS   = 3 * 60000;   // an audit in flight longer than this is presumed dead, not running
+var AUDIT_TRIES      = 3;           // attempts per request before giving up
+var AUDIT_BACKOFF    = [2000, 8000, 30000];
+var AUDIT_TIMEOUT_MS = 20000;       // abandon a stalled GET — see netGetRetry
+var AUDIT_DEADLINE_MS = 90000;      // ...and abandon the whole AUDIT after this, however many
+                                    // requests are left. Per-request timeouts alone don't bound the
+                                    // total: 3 tries plus the chunked fallback could otherwise run
+                                    // for minutes and outlive AUDIT_STUCK_MS, letting a second audit
+                                    // start on top of the first. Must stay well under AUDIT_STUCK_MS.
+var AUDIT_CHUNK      = 16;          // fallback batch size when the whole-set query fails
 
 MDS.init(function (msg) {
   if (msg.event === "inited") { boot(); }
@@ -43,7 +62,10 @@ function boot() {
     if (!addr) logMsg("warn", "Couldn't confirm the FutureCash contract script on this node — collecting a matured stake may fail. Reopen the app, or check the node is reachable.", function () {});
   });
   refresh();
-  runAudit(true);           // audit on launch, as the user asked
+  // Show the stored verdict first, then audit only if it is actually due. Forcing a fresh audit on
+  // every launch (as 3.1.x did) meant a user who opens the app ten times an hour made ten full
+  // round trips for a verdict that was still valid — load the audit service does not need.
+  restoreAudit(function () { runAudit(false); });
   renderRecover();          // surface any coins stuck on retired addresses
   var lw = $("lockWhen"); if (lw) lw.min = toLocalInput(new Date());
   updateLockPreview();
@@ -88,38 +110,243 @@ function setTab(t) {
 }
 
 /* ---------- Audit (page-side; writes at-risk set + freshness for the service) ----------
- * audit_ok=1 is set ONLY when BOTH /keyaudit AND /reuse returned usable data. On any failure we
- * set audit_ok=0 so the service will NOT bare-collect against an untrusted/partial verdict (it
- * either sweeps as a fail-safe, if rescue is configured, or waits). */
+ * ALL HTTP lives here in the page, never in the service. MDS services call NETService.GET
+ * SYNCHRONOUSLY on the service thread, and core's RPCClient.sendGETHTTPS sets a connect timeout but
+ * NO read timeout — a server that accepts the connection and then stalls would block the guardian's
+ * message loop, freezing collects and sweeps. The page has timers and can abandon a stalled request,
+ * so the audit runs here and hands its verdict to the service through MDS.keypair.
+ *
+ * audit_ok=1 is set ONLY when BOTH /keyaudit AND /reuse returned usable data, so the service never
+ * bare-collects against a partial verdict (a missing reuse answer can only UNDER-report risk).
+ * A FAILED audit no longer clears anything — see auditFailed. */
+
+// One GET with an abandon-guard and bounded retry. MDS.net.GET has no read timeout, so without the
+// timer a stalled response hangs the callback (and the "Auditing…" message) forever. `settled`
+// makes the timer and the callback mutually exclusive, so a late reply can't resurrect a request we
+// already gave up on and double-call cb.
+function netGetRetry(url, tries, deadline, cb) {
+  var attempt = 0;
+  function go() {
+    attempt++;
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return;
+      settled = true;
+      retryOrFail("timed out");
+    }, AUDIT_TIMEOUT_MS);
+    try {
+      MDS.net.GET(url, function (res) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        var body = parseNet(res);
+        if (body) { cb(body, null); return; }
+        retryOrFail((res && res.error) ? String(res.error) : "no response");
+      });
+    } catch (e) {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      retryOrFail(errMsg(e));
+    }
+  }
+  function retryOrFail(why) {
+    if (attempt >= tries) { cb(null, why); return; }
+    if (deadline && Date.now() >= deadline) { cb(null, why + " (gave up)"); return; }
+    setTimeout(go, AUDIT_BACKOFF[Math.min(attempt - 1, AUDIT_BACKOFF.length - 1)]);
+  }
+  go();
+}
+// Absolute cut-off for every request belonging to the CURRENT audit.
+function auditDeadline() { return (AUDIT_START_MS || Date.now()) + AUDIT_DEADLINE_MS; }
+
+// The whole-key query is ~4.3KB of URL (64 pubkeys). That is under the usual 8KB proxy header limit
+// but not by much, and we can't see the proxy in front of the service. So: try the single request
+// first (cheapest for the server), and only if it fails split into chunks — an automatic workaround
+// for a URL-size limit that costs extra requests only on a path that has already failed.
+function fetchKeyAudit(localKeys, dests, cb) {
+  var pubs = [];
+  for (var i = 0; i < localKeys.length; i++) { if (localKeys[i] && localKeys[i].publickey) pubs.push(localKeys[i].publickey); }
+  if (!pubs.length) { cb(null, "this node reported no keys"); return; }
+  var url = AUDIT_API + "?keys=" + encodeURIComponent(pubs.join(","));
+  // Ask for the reuse verdicts in the SAME response. A server that supports it answers with
+  // reuse_included:true and the whole audit costs one round trip instead of two. Older deployments
+  // ignore the extra parameter, and we fall back to the separate /reuse call — so this must never be
+  // assumed, only detected.
+  if (dests && dests.length) url += "&reuse=" + encodeURIComponent(dests.join(","));
+  netGetRetry(url, AUDIT_TRIES, auditDeadline(), function (body, err) {
+    if (body && body.keys) { cb(body, null); return; }
+    fetchKeyAuditChunked(pubs, cb);
+  });
+}
+
+// Address -> reuse verdict, from a /keyaudit response that already carries the verdicts inline.
+// Key entries and destination entries have the same shape (address/miniaddress/reused/reuse_count),
+// which is what lets classifyAndStore read either without caring where it came from.
+function reuseMapFrom(keys, dests) {
+  var m = {};
+  function add(r) {
+    if (!r) return;
+    if (r.address) m[String(r.address).toUpperCase()] = r;
+    if (r.miniaddress) m[String(r.miniaddress).toUpperCase()] = r;
+  }
+  var i;
+  for (i = 0; i < (keys || []).length; i++) add(keys[i]);
+  for (i = 0; i < (dests || []).length; i++) add(dests[i]);
+  return m;
+}
+function fetchKeyAuditChunked(pubs, cb) {
+  var out = [], tip = 0, i = 0;
+  function nextChunk() {
+    if (i >= pubs.length) { cb({ keys: out, archive_tip: tip }, null); return; }
+    var slice = pubs.slice(i, i + AUDIT_CHUNK); i += AUDIT_CHUNK;
+    netGetRetry(AUDIT_API + "?keys=" + encodeURIComponent(slice.join(",")), 2, auditDeadline(), function (body) {
+      // Any failed chunk aborts the whole audit. A PARTIAL key set is not a cheaper audit — it is a
+      // wrong one: the keys we didn't get back are exactly the ones whose reuse we'd be missing.
+      if (!body || !body.keys) { cb(null, "audit service unreachable"); return; }
+      for (var j = 0; j < body.keys.length; j++) out.push(body.keys[j]);
+      if (body.archive_tip) tip = body.archive_tip;
+      nextChunk();
+    });
+  }
+  nextChunk();
+}
+
+// /reuse takes ANY Mx or 0x address, not just our own keys, so the same call that checks this node's
+// addresses also checks where we SEND money (the rescue safe). Keyed by both hex and Mx so either
+// form resolves. cb(map|null) — null means the reuse DB didn't answer.
+function fetchReuse(addrs, deadline, cb) {
+  if (!addrs.length) { cb({}); return; }
+  netGetRetry(REUSE_API + "?addrs=" + encodeURIComponent(addrs.join(",")), AUDIT_TRIES, deadline, function (body) {
+    if (!body || !body.results) { cb(null); return; }
+    var m = {};
+    for (var i = 0; i < body.results.length; i++) {
+      var r = body.results[i];
+      if (!r) continue;
+      if (r.address) m[String(r.address).toUpperCase()] = r;
+      if (r.miniaddress) m[String(r.miniaddress).toUpperCase()] = r;
+    }
+    cb(m);
+  });
+}
+
+// Bring back the last stored verdict (and its freshness clock) so the page renders without a network
+// call. Freshness must survive a page reload — otherwise every reopen looks "due" and re-audits.
+function restoreAudit(cb) {
+  cfgGet("audit_view", "", function (raw) {
+    if (raw) { try { LAST_AUDIT = JSON.parse(raw); } catch (e) { LAST_AUDIT = null; } }
+    cfgGet("audit_at", "0", function (at) {
+      var t = Number(at) || 0;
+      if (t) AUDIT_NEXT_MS = t + AUDIT_REFRESH_MS;
+      if (LAST_AUDIT) { renderAudit(); renderHarden(); }
+      cb();
+    });
+  });
+}
+
 function runAudit(force) {
-  if (!force && LAST_AUDIT_MS && (Date.now() - LAST_AUDIT_MS < AUDIT_MIN_GAP)) return;
-  LAST_AUDIT_MS = Date.now();
-  var el = $("auditStatus"); if (el) { el.className = "audit-status show"; el.textContent = "Auditing your 64 keys…"; }
+  // The in-flight guard must never become permanent. Every path out of an audit clears it, but they
+  // all hang off callbacks — if MDS.cmd itself never calls back (a wedged node), a one-way flag would
+  // silently stop this app ever auditing again, which is precisely the "stuck forever" failure we're
+  // fixing. So the guard expires.
+  if (AUDIT_IN_FLIGHT && (Date.now() - AUDIT_START_MS) < AUDIT_STUCK_MS) return;
+  if (!force && AUDIT_NEXT_MS && Date.now() < AUDIT_NEXT_MS) return;
+  AUDIT_IN_FLIGHT = true;
+  AUDIT_START_MS = Date.now();
+  setAuditMsg("Auditing your 64 keys…", "");
   MDS.cmd("keys action:list", function (res) {
     if (!res || !res.status || !res.response || !res.response.keys) {
-      cfgSet("audit_ok", "0", function () {});
-      if (el) { el.className = "audit-status show err"; el.textContent = "Couldn't read your keys (keys action:list) — this dapp must run on your own node."; }
+      auditFailed("Couldn't read your keys (keys action:list) — this dapp must run on your own node.");
       return;
     }
     var localKeys = res.response.keys; // [{publickey, uses, ...}]
-    var pubs = localKeys.map(function (k) { return k.publickey; }).join(",");
-    MDS.net.GET(AUDIT_API + "?keys=" + encodeURIComponent(pubs), function (ar) {
-      var data = parseNet(ar);
-      if (!data || !data.keys) {
-        cfgSet("audit_ok", "0", function () {});
-        if (el) { el.className = "audit-status show err"; el.textContent = "Couldn't reach the audit service. Auto-collect of safe stakes is paused until it succeeds; your funds are untouched."; }
-        return;
-      }
-      var keyRows = data.keys;
-      var addrs = keyRows.filter(function (k) { return k.address; }).map(function (k) { return k.address; }).join(",");
-      MDS.net.GET(REUSE_API + "?addrs=" + encodeURIComponent(addrs), function (rr) {
-        var rd = parseNet(rr), reuseByAddr = {};
-        var full = !!(rd && rd.results);   // reuse DB also answered => a complete, trustworthy audit
-        if (full) rd.results.forEach(function (r) { if (r.address) reuseByAddr[String(r.address).toUpperCase()] = r; });
-        classifyAndStore(localKeys, keyRows, reuseByAddr, data.archive_tip, full);
+    // The addresses we SEND money to go into the same request as our own keys. /reuse (and the newer
+    // /keyaudit) take any address, so verifying the rescue destination costs no extra round trip.
+    collectDestinations(function (dests) {
+      fetchKeyAudit(localKeys, dests, function (data, err) {
+        if (!data || !data.keys) {
+          auditFailed("Couldn't reach the audit service" + (err ? " (" + err + ")" : "") + ".");
+          return;
+        }
+        var keyRows = data.keys, addrs = [];
+        for (var i = 0; i < keyRows.length; i++) { if (keyRows[i] && keyRows[i].address) addrs.push(keyRows[i].address); }
+        // No addresses back means we have nothing to judge — which would otherwise sail through as a
+        // "complete" audit that actually verified nothing at all.
+        if (!addrs.length) { auditFailed("The audit service returned no usable key data."); return; }
+
+        // One round trip: the server already answered the reuse question inline.
+        if (data.reuse_included) {
+          classifyAndStore(localKeys, keyRows, reuseMapFrom(keyRows, data.destinations), data.archive_tip, true, dests);
+          return;
+        }
+        // Older server (or the chunked fallback): ask /reuse separately.
+        fetchReuse(addrs.concat(dests), auditDeadline(), function (reuseByAddr) {
+          var full = !!reuseByAddr;   // reuse DB answered too => a complete, trustworthy audit
+          classifyAndStore(localKeys, keyRows, reuseByAddr || {}, data.archive_tip, full, dests);
+        });
       });
     });
   });
+}
+
+// One-off reuse lookup for a single address the user is about to trust with money.
+// cb({reused,count}) on an answer, cb(null) when the reuse DB couldn't be reached — the caller
+// decides what an unverifiable address means, since blocking on an unreachable service is the very
+// failure mode this release exists to remove.
+function checkAddrReuse(addr, cb) {
+  if (!addr) { cb(null); return; }
+  // Interactive: the user is waiting on a button, so this gets its own short deadline rather than
+  // the audit's — it is not part of an audit and must not inherit a cut-off that has already passed.
+  fetchReuse([addr], Date.now() + 30000, function (m) {
+    if (!m) { cb(null); return; }
+    var r = m[String(addr).toUpperCase()];
+    cb(r ? { reused: !!r.reused, count: Number(r.reuse_count) || 0 } : { reused: false, count: 0 });
+  });
+}
+
+// The addresses this app SENDS money to, for the reuse batch above: the configured rescue safe and
+// the minted same-node clean address.
+function collectDestinations(cb) {
+  cfgGet("safe_address", "", function (safe) {
+    cfgGet("clean_addr", "", function (raw) {
+      var out = [], blob = null;
+      if (safe) out.push(safe);
+      try { blob = raw ? JSON.parse(raw) : null; } catch (e) { blob = null; }
+      if (blob && blob.mx && blob.mx !== safe) out.push(blob.mx);
+      cb(out);
+    });
+  });
+}
+
+/* A failed audit must NEVER clear a verdict that is still inside its freshness window.
+ *
+ * Before 3.2.0 every failure path wrote audit_ok=0 immediately, so a single unreachable request
+ * threw away a perfectly good audit that might have been two minutes old — and gated every collect
+ * behind "Couldn't reach the audit service" even though the user's keys were demonstrably fine.
+ * That is the bug behind the bulk of those reports. The verdict now expires on its own clock
+ * (guardian.js AUDIT_FRESH_MS, backed by the offline uses-drift check), and a failure records only
+ * why, for the UI. */
+function auditFailed(msg) {
+  AUDIT_IN_FLIGHT = false;
+  AUDIT_NEXT_MS = Date.now() + AUDIT_FAIL_GAP;
+  cfgSet("audit_last_err", msg, function () {
+    cfgSet("audit_last_try", "" + Date.now(), function () {
+      // Ask the guardian's OWN gate whether the previous verdict still counts, rather than
+      // re-deriving the rule here — a message that disagrees with what the daemon actually does is
+      // how users end up believing collecting has stopped when it hasn't.
+      auditUsable(function (v) {
+        setAuditMsg(msg + (v.ok
+          ? " Using your last good audit (" + timeAgo(v.at) + ") — collecting continues."
+          : " Auto-collect of safe stakes is paused until it succeeds; your funds are untouched."),
+          v.ok ? "warn" : "err");
+        refresh();
+      });
+    });
+  });
+}
+function setAuditMsg(text, cls) {
+  var el = $("auditStatus"); if (!el) return;
+  el.className = "audit-status show" + (cls ? " " + cls : "");
+  el.textContent = text;
 }
 function parseNet(res) {
   if (!res) return null;
@@ -128,7 +355,7 @@ function parseNet(res) {
   return b || null;
 }
 
-function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full) {
+function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, dests) {
   var byPk = {};
   keyRows.forEach(function (u) { if (u && u.publickey) byPk[String(u.publickey).toUpperCase()] = u; });
   var atRiskAddrs = [], rows = [], anyRisk = false, maxReuse = 0;
@@ -149,14 +376,41 @@ function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full) {
     if (reuseCount > maxReuse) maxReuse = reuseCount;
     rows.push({ i: i + 1, addr: u.miniaddress || u.address || "(n/a)", local: local, sigs: sigs, risk: risk, reused: reused, reuseCount: reuseCount });
   });
-  LAST_AUDIT = { atRisk: atRiskAddrs, rows: rows, anyRisk: anyRisk, maxReuse: maxReuse, archiveTip: archiveTip, full: full };
-  // Hand the at-risk set to the background service (so it knows which payouts to sweep), then mark
-  // the audit's success + freshness. audit_ok=1 ONLY on a COMPLETE audit (both APIs) — a partial one
-  // can under-report reuse, so it must not license bare-collecting a "safe" coin.
+  // Is a destination we SEND rescued money to itself a known-reused address? The reuse DB is
+  // refreshed every 30 min by the harvester, so an address that was clean when the user chose it can
+  // be flagged later — this re-check rides along on the audit at no extra request cost.
+  var badDest = null;
+  if (full) {
+    for (var d = 0; d < (dests || []).length; d++) {
+      var ri = reuseByAddr[String(dests[d]).toUpperCase()];
+      if (ri && ri.reused) { badDest = { addr: dests[d], count: Number(ri.reuse_count) || 0 }; break; }
+    }
+  }
+  LAST_AUDIT = { atRisk: atRiskAddrs, rows: rows, anyRisk: anyRisk, maxReuse: maxReuse, archiveTip: archiveTip, full: full, badDest: badDest };
+
+  AUDIT_IN_FLIGHT = false;
+  AUDIT_NEXT_MS = Date.now() + AUDIT_REFRESH_MS;
+
+  // WRITE ORDER MATTERS and is not arbitrary (see setAtRiskAddrs in guardian.js):
+  //   at-risk set -> uses fingerprint -> destination verdict -> audit_ok -> audit_at
+  // audit_at goes LAST so freshness can never outrun the verdict it describes, and the fingerprint
+  // goes BEFORE audit_ok so the guardian's offline re-confirm can never test a fresh verdict against
+  // a stale snapshot. audit_ok=1 ONLY on a COMPLETE audit (both APIs) — a partial one can
+  // under-report reuse, so it must not license bare-collecting a "safe" coin.
   setAtRiskAddrs(atRiskAddrs, function () {
-    cfgSet("audit_ok", full ? "1" : "0", function () {
-      cfgSet("audit_at", "" + Date.now(), function () {
-        cfgSet("audit_archive_tip", "" + (archiveTip || 0), function () { renderAudit(); renderHarden(); refresh(); });
+    cfgSet("audit_uses", usesFingerprint(localKeys), function () {
+      setSafeReused(badDest, function () {
+        cfgSet("audit_ok", full ? "1" : "0", function () {
+          cfgSet("audit_at", "" + Date.now(), function () {
+            cfgSet("audit_archive_tip", "" + (archiveTip || 0), function () {
+              // Persist the rendered verdict too, so reopening the app shows the last result
+              // immediately — and still shows it when the audit service can't be reached at all.
+              cfgSet("audit_view", JSON.stringify(LAST_AUDIT), function () {
+                cfgSet("audit_last_err", "", function () { renderAudit(); renderHarden(); refresh(); });
+              });
+            });
+          });
+        });
       });
     });
   });
@@ -166,7 +420,13 @@ function renderAudit() {
   var el = $("auditStatus");
   if (!LAST_AUDIT) { if (el) { el.className = "audit-status"; } return; }
   if (el) {
-    if (LAST_AUDIT.anyRisk) {
+    if (LAST_AUDIT.badDest) {
+      // Loudest state in the app: the place we sweep RESCUED money to is itself a reused address.
+      // Ranked above key-reuse risk because it breaks the escape route, not just the front door.
+      el.className = "audit-status show err";
+      el.textContent = "⚠ Your safe destination " + shortA(LAST_AUDIT.badDest.addr) + " is a REUSED address (signed ×"
+        + LAST_AUDIT.badDest.count + "). Rescuing there would move your money onto another exposed key — set a fresh safe address on the Guardian tab.";
+    } else if (LAST_AUDIT.anyRisk) {
       var sev = LAST_AUDIT.maxReuse > 3 ? "err" : "warn";
       el.className = "audit-status show " + sev;
       el.textContent = "⚠ Key-reuse risk detected" + (LAST_AUDIT.maxReuse ? " (reused ×" + LAST_AUDIT.maxReuse + ")" : "") + ". At-risk stakes must be swept to a safe wallet.";
@@ -285,7 +545,7 @@ function renderDash(s) {
   // A COMPLETE audit (both APIs) is enough to offer safe-collect — safety is decided PER COIN
   // (at_risk=0), so a coin paying to a clean address is collectable even if OTHER addresses are
   // reused. The engine still gates the actual collect on audit freshness.
-  var auditUsable = !!(LAST_AUDIT && LAST_AUDIT.full);
+  var auditComplete = !!(LAST_AUDIT && LAST_AUDIT.full);
   var html = '';
   var safeAction = '';
   // The auto-collect switch is offered even when nothing has matured yet. Previously it lived inside
@@ -298,7 +558,7 @@ function renderDash(s) {
     safeDetail += " Auto-collect is <b>on</b> — matured stakes are collected to your own address whenever Future Cash is open. There's no rush: until then they stay safely locked away.";
     safeAction = '<span class="pill ok">auto-collect ON</span> <button class="btn ghost" onclick="toggleSafe(false)">Turn off</button>';
     if (safeN) safeAction += ' <button class="btn ghost" onclick="collectAllSafeNow()">Collect all now</button>';
-  } else if (auditUsable) {
+  } else if (auditComplete) {
     safeDetail += " Turn on auto-collect and Future Cash will gather up your matured stakes to your own address each time you open it — no buttons to hunt for.";
     safeAction = '<button class="btn ok" onclick="toggleSafe(true)">Turn on auto-collect</button>';
     if (safeN) safeAction += ' <button class="btn ghost" onclick="collectAllSafeNow()">Collect ' + fmtAmt(safeA) + ' now</button>';
@@ -320,6 +580,12 @@ function renderDash(s) {
   var riskAction = '';
   if (riskN || (LAST_AUDIT && LAST_AUDIT.anyRisk)) {
     var destTxt = s.safe ? (esc(shortA(s.safe)) + (s.safeMode === "samenode" ? " · this node" : " · external")) : "not set";
+    // The destination itself has been flagged by the reuse DB. Say so here as well as in the audit
+    // banner — this is the card the user acts on, and rescue of NEW at-risk stakes is paused.
+    if (s.safeReused) {
+      riskDetail += ' <span class="danger-text">Your safe destination is a REUSED address (signed ×' + esc(s.safeReused.count)
+        + '). Rescuing new stakes is paused so your money isn\'t moved onto another exposed key — set a fresh destination below.</span>';
+    }
     if (s.rescueEnabled) {
       riskAction = '<div class="dest-row">rescue ON → <b>' + destTxt + '</b></div>'
         + '<button class="btn ghost sm" onclick="chooseFlowA()">Change destination</button> <button class="btn ghost sm" onclick="disableRescue()">Stop</button>';
@@ -374,15 +640,24 @@ function chooseFlowB() {
 function saveSafeAndEnable() {
   var addr = $("safeInput").value.trim();
   var msg = $("flowAmsg");
-  setSafeAddress(addr, function (r) {
-    if (!r || !r.ok) { msg.className = "inline-msg err"; msg.textContent = (r && r.error) || "Invalid address."; return; }
-    setRescueEnabled(true, function (r2) {
-      if (!r2 || !r2.ok) { msg.className = "inline-msg err"; msg.textContent = (r2 && r2.error) || "Couldn't enable rescue."; return; }
-      msg.className = "inline-msg ok"; msg.textContent = "Rescue is ON → external wallet. Collected at-risk stakes will be swept there.";
-      $("flowA").classList.add("hidden");
-      refresh();
+  function save(reuse) {
+    setSafeAddress(addr, reuse, function (r) {
+      if (!r || !r.ok) { msg.className = "inline-msg err"; msg.textContent = (r && r.error) || "Invalid address."; return; }
+      setRescueEnabled(true, function (r2) {
+        if (!r2 || !r2.ok) { msg.className = "inline-msg err"; msg.textContent = (r2 && r2.error) || "Couldn't enable rescue."; return; }
+        msg.className = "inline-msg ok";
+        msg.textContent = "Rescue is ON → external wallet. Collected at-risk stakes will be swept there."
+          + (r.verified ? " Address verified clean." : " (Couldn't reach the reuse database to verify it — Future Cash re-checks on every audit and warns you if it turns out to be reused.)");
+        $("flowA").classList.add("hidden");
+        refresh();
+      });
     });
-  });
+  }
+  // Verify the destination is not itself a reused address BEFORE trusting it with rescued money.
+  // Skip the lookup for a malformed address — setSafeAddress rejects it anyway, no point in a request.
+  if (!/^M[xX][0-9A-Za-z]+$/.test(addr)) { save(null); return; }
+  msg.className = "inline-msg"; msg.textContent = "Checking that address is clean…";
+  checkAddrReuse(addr, save);
 }
 function useSameNodeSafe() {
   var msg = $("flowAmsg");
@@ -484,15 +759,29 @@ function doLock() {
       } else { fail((r && r.error) || "Lock failed."); }
     });
   }
+  // Locking to a recipient whose key is already reused means the money lands on an exposed address
+  // at maturity. Warn, but do NOT block: it may be a third party's address and the choice is the
+  // user's. An unreachable reuse DB is silent here — a warning we can't substantiate is just noise.
+  function withPayoutChecked(hex, label) {
+    checkAddrReuse(hex, function (reuse) {
+      if (reuse && reuse.reused) {
+        if (!confirm("Warning: " + label + " is a REUSED address (signed " + reuse.count + " times).\n\nIts key is already exposed, so anything that lands there when this stake matures could be taken. Lock to it anyway?")) {
+          fail("Cancelled — ask the recipient for a fresh address.");
+          return;
+        }
+      }
+      withPayout(hex, label);
+    });
+  }
   if (to === "someone") {
     var rcp = ($("lockRecipient").value || "").trim();
-    if (/^0x[0-9a-fA-F]{2,}$/.test(rcp)) { withPayout(rcp, shortA(rcp)); return; }   // already a 0x address
+    if (/^0x[0-9a-fA-F]{2,}$/.test(rcp)) { withPayoutChecked(rcp, shortA(rcp)); return; }   // already a 0x address
     if (!/^M[xX][0-9A-Za-z]+$/.test(rcp)) { fail("Enter the recipient's Mx (or 0x) address."); return; }
     MDS.cmd("checkaddress address:" + rcp, function (r) {
       var resp = r && r.response;                                          // checkaddress hex is under "0x" (or "original")
       var hex = resp && (resp["0x"] || resp.original || resp["0xaddress"] || resp.address);
       if (!hex || !/^0x/i.test(hex)) { fail("Couldn't resolve that recipient address."); return; }
-      withPayout(hex, shortA(rcp));
+      withPayoutChecked(hex, shortA(rcp));
     });
   } else {
     getOrMintCleanAddr(function (r) {
@@ -568,8 +857,8 @@ function stakeRow(s, tip) {
   // At-risk stakes stay on the rescue path — no bare-collect button for them.
   var action = "";
   if (s.ready && !risk) {
-    var auditUsable = !!(LAST_AUDIT && LAST_AUDIT.full);
-    action = auditUsable
+    var auditComplete = !!(LAST_AUDIT && LAST_AUDIT.full);
+    action = auditComplete
       ? '<button class="btn ok sm" onclick="collectOne(\'' + escJs(s.coinid) + '\')">Collect now</button>'
       : '<button class="btn ghost sm" onclick="runAudit(true)">Re-audit to collect</button>';
   }

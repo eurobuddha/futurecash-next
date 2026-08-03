@@ -41,6 +41,9 @@ var LOG_MSG_MAX         = 300; // Activity-log line cap. It clips the TAIL, so a
 var AUDIT_FRESH_MS      = 30 * 60000; // a SAFE bare-collect requires a successful audit no older than this.
                                // Older/failed/never-run => the payout can't be TRUSTED safe, so we never
                                // bare-collect onto it; if rescue is configured we sweep it (fail-safe), else wait.
+var AUDIT_MAX_MS        = 24 * 3600000; // ...unless the verdict can be RE-CONFIRMED offline (see auditUsable),
+                               // in which case it stands until this hard cap. Bounds how long we can run on a
+                               // local-only re-confirmation when the audit service is unreachable.
 
 // Known FutureCash / Maximize contract address (matured collections land here) — scanned directly
 // as a backup to deriving the address from the script string.
@@ -57,6 +60,7 @@ var g_vaultLocked = false;
 var g_lockNotified = false;
 var g_atRisk = {};      // canonAddr -> true, the at-risk payout addresses (from the page audit)
 var g_safeMode = "external"; // "external" (a different wallet) or "samenode" (a fresh clean addr on THIS node)
+var g_safeReused = null;     // {addr,count} when the reuse DB says our own SAFE destination is reused
 
 /* ----- ES5 helpers ----- */
 function nowMs() { return (Date && Date.now) ? Date.now() : new Date().getTime(); }
@@ -155,11 +159,86 @@ function loadAtRisk(cb) {
     // then can't auto-sweep. Flagging forces the rescue path (collect + explicit-key sweep to the safe).
     retiredAddrs(function (rlist) {
       for (var j = 0; j < rlist.length; j++) if (rlist[j]) g_atRisk[canonAddr(rlist[j])] = true;
-      cfgGet("safe_mode", "external", function (m) { g_safeMode = (m === "samenode") ? "samenode" : "external"; cb(); });
+      cfgGet("safe_mode", "external", function (m) {
+        g_safeMode = (m === "samenode") ? "samenode" : "external";
+        cfgGet("safe_reused", "", function (sr) {
+          g_safeReused = null;
+          if (sr) { try { g_safeReused = JSON.parse(sr); } catch (e) { g_safeReused = null; } }
+          cb();
+        });
+      });
     });
   });
 }
 function isAtRisk(addr) { return !!(addr && g_atRisk[canonAddr(addr)] === true); }
+
+/* ----- Audit verdict: freshness, and offline re-confirmation -----
+ * Written by the page (ui.js runs all HTTP), read here. ONE definition of "may we trust the verdict",
+ * used by the engine, by the manual collect, and by the page's own status message — a UI that states
+ * a different rule than the daemon enforces is how users conclude collecting has stopped when it
+ * hasn't. */
+
+// A canonical publickey:uses string for the node's whole key set. Sorted, so it is stable, and any
+// change — a key signing again, a key appearing, the set being rebuilt — changes the string.
+function usesFingerprint(keys) {
+  var parts = [];
+  if (isArr(keys)) {
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (!k || !k.publickey) continue;
+      parts.push(String(k.publickey).toUpperCase() + ":" + (toInt(k.uses)));
+    }
+  }
+  parts.sort();
+  return parts.join("|");
+}
+
+// cb({ok, at, mode}) — mode: "fresh" | "reconfirmed" | "stale" | "partial" | "none".
+//
+// Inside AUDIT_FRESH_MS the stored verdict simply stands. Past it we do NOT immediately refuse:
+// re-read this node's key counters (local, free, no network) and compare them to the fingerprint
+// taken when the audit ran. If nothing moved, the node has signed nothing since, so the verdict still
+// describes reality and stands until AUDIT_MAX_MS. That is what keeps collecting working when the
+// audit service is unreachable, which used to stop it dead.
+//
+// LIMIT — and it is a real one: this proves THIS NODE did not sign again. It cannot see brand-new
+// on-chain reuse by someone else holding a copy of the seed; only the remote /keyaudit spend_blocks
+// comparison detects that. So it is a fallback that buys time for the network to come back, never a
+// replacement for the remote audit — the page keeps retrying throughout.
+function auditUsable(cb) {
+  cfgGet("audit_ok", "0", function (aok) {
+    cfgGet("audit_at", "0", function (aat) {
+      var at = toInt(aat), age = nowMs() - at;
+      if (aok !== "1" || !at) { cb({ ok: false, at: at, mode: at ? "partial" : "none" }); return; }
+      if (age < AUDIT_FRESH_MS) { cb({ ok: true, at: at, mode: "fresh" }); return; }
+      if (age >= AUDIT_MAX_MS) { cb({ ok: false, at: at, mode: "stale" }); return; }
+      cfgGet("audit_uses", "", function (fp) {
+        if (!fp) { cb({ ok: false, at: at, mode: "stale" }); return; }
+        mcmd("keys action:list", function (r) {
+          var keys = (r && r.status && r.response && r.response.keys) ? r.response.keys : null;
+          if (!keys) { cb({ ok: false, at: at, mode: "stale" }); return; }
+          cb(usesFingerprint(keys) === fp
+            ? { ok: true, at: at, mode: "reconfirmed" }
+            : { ok: false, at: at, mode: "stale" });
+        });
+      });
+    });
+  });
+}
+
+// Record whether the destination we sweep rescued money TO is itself a known-reused address.
+// Written by the page from the same /reuse batch that audits our keys. bad = {addr,count} | null.
+function setSafeReused(bad, cb) {
+  cfgGet("safe_reused", "", function (prev) {
+    var next = bad ? JSON.stringify(bad) : "";
+    if (next === prev) { g_safeReused = bad || null; if (cb) cb(); return; }
+    cfgSet("safe_reused", next, function () {
+      g_safeReused = bad || null;
+      if (!bad) { logMsg("info", "Safe destination re-checked and clean", function () { if (cb) cb(); }); return; }
+      logMsg("error", "Your SAFE destination is a REUSED address (signed " + bad.count + "x) — rescuing there would move your money onto another exposed key. Set a fresh safe address. | address:" + bad.addr, function () { if (cb) cb(); });
+    });
+  });
+}
 
 /* ----- Status snapshot for the UI ----- */
 function writeStatus(tip, cb) {
@@ -714,9 +793,19 @@ function isSafeUsable(safe, forbiddenObj) {
   if (!validMx(safe)) return false;
   // same-node mode: the safe IS one of our own (fresh, clean) addresses — allow it, but never a
   // reused/at-risk one. external mode: reject anything this node tracks (must be a different wallet).
+  //
+  // Whether the safe is a KNOWN-REUSED address is deliberately NOT tested here. isAtRisk only covers
+  // this node's own keys, so it can say nothing about an external wallet; that answer comes from the
+  // reuse DB via g_safeReused, and it must not feed this function — a false here also stops sweeping
+  // coins that are ALREADY stranded on an exposed address, which is strictly worse than moving them.
+  // The reuse gate is applied to NEW at-risk collects only, in reconcile (safeReused).
   if (g_safeMode === "samenode") return !isAtRisk(safe);
   if (forbiddenObj[safe] === true) return false;
   return true;
+}
+// Is our configured safe destination itself flagged reused by the reuse DB?
+function safeIsReused(safe) {
+  return !!(g_safeReused && g_safeReused.addr && safe && canonAddr(g_safeReused.addr) === canonAddr(safe));
 }
 
 // ONE-TIME purge of work rows that only ever got in because of the pre-3.1.21 ownership check
@@ -770,34 +859,38 @@ function reconcile(tip) {
                         // payout is safe). Rescue (collect+sweep) requires a usable safe address AND an
                         // unlocked vault, checked BEFORE collecting so an at-risk/unknown coin is only
                         // pulled onto its exposed address when a sweep can immediately follow.
-                        cfgGet("audit_ok", "0", function (aok) {
-                          cfgGet("audit_at", "0", function (aat) {
-                            var auditFresh = (aok === "1") && ((nowMs() - toInt(aat)) < AUDIT_FRESH_MS);
-                            var safeUsable = safe && isSafeUsable(safe, sets.allTracked);
-                            function proceed(canSweep) {
-                              collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, sets.ownDefault, function () {
-                                reconcileCollects(tip, function () {
-                                  detectCollectedForSweep(tip, function () {
-                                    function afterStranded() {
-                                      function afterSweep() { reconcileSweeps(tip, safe, function () { finish(); }); }
-                                      if (canSweep) sweepPending(tip, safe, afterSweep);
-                                      else afterSweep();
-                                    }
-                                    // Only hunt stranded coins when we can actually sweep them (usable safe + unlocked).
-                                    if (canSweep) detectStrandedForSweep(tip, afterStranded);
-                                    else afterStranded();
-                                  });
+                        auditUsable(function (verdict) {
+                          var auditFresh = verdict.ok;
+                          var safeUsable = safe && isSafeUsable(safe, sets.allTracked);
+                          // The reuse DB has flagged our own safe destination. Sweeping a coin that is
+                          // ALREADY on an exposed address still goes ahead (leaving it there is worse),
+                          // but we stop pulling FRESH at-risk stakes out of the contract for it: an
+                          // uncollected coin is not at risk at all, so waiting for the user to set a
+                          // clean destination beats relocating money onto another exposed key.
+                          var badSafe = safeIsReused(safe);
+                          function proceed(canSweep) {
+                            collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep && !badSafe, sets.ownDefault, function () {
+                              reconcileCollects(tip, function () {
+                                detectCollectedForSweep(tip, function () {
+                                  function afterStranded() {
+                                    function afterSweep() { reconcileSweeps(tip, safe, function () { finish(); }); }
+                                    if (canSweep) sweepPending(tip, safe, afterSweep);
+                                    else afterSweep();
+                                  }
+                                  // Only hunt stranded coins when we can actually sweep them (usable safe + unlocked).
+                                  if (canSweep) detectStrandedForSweep(tip, afterStranded);
+                                  else afterStranded();
                                 });
                               });
-                            }
-                            if (rescueEnabled && safeUsable) {
-                              vaultLocked(function (locked) {
-                                g_vaultLocked = locked;
-                                if (locked && !g_lockNotified) { g_lockNotified = true; logMsg("warn", "Vault locked — rescue paused until you unlock it", function () { proceed(false); }); }
-                                else { if (!locked) g_lockNotified = false; proceed(!locked); }
-                              });
-                            } else { proceed(false); }
-                          });
+                            });
+                          }
+                          if (rescueEnabled && safeUsable) {
+                            vaultLocked(function (locked) {
+                              g_vaultLocked = locked;
+                              if (locked && !g_lockNotified) { g_lockNotified = true; logMsg("warn", "Vault locked — rescue paused until you unlock it", function () { proceed(false); }); }
+                              else { if (!locked) g_lockNotified = false; proceed(!locked); }
+                            });
+                          } else { proceed(false); }
                         });
                       });
                     });
@@ -814,9 +907,29 @@ function reconcile(tip) {
 }
 
 /* ----- UI-facing API ----- */
-function setSafeAddress(addr, cb) {
+// `reuse` is the reuse-DB verdict for this address, looked up by the PAGE (all HTTP lives there —
+// see ui.js checkAddrReuse):
+//   {reused:true, count:N} -> refuse outright
+//   {reused:false}         -> accept, verified clean
+//   null / undefined       -> accept, but UNVERIFIED
+//
+// Until 3.2.0 this validated only that the address was a well-formed Mx that this node doesn't
+// track. It never asked whether the destination was CLEAN — so Future Cash would happily sweep
+// rescued at-risk funds onto a known-reused address, moving money off one exposed key onto another,
+// which is the exact failure the app exists to prevent. isAtRisk can't answer this: it only covers
+// this node's own keys, and an external safe is by definition not one of them. The reuse DB can,
+// because /reuse accepts any address.
+//
+// An UNVERIFIED address is still accepted: refusing to let someone configure a safe because the
+// network is down would reproduce exactly the failure this release exists to fix. It is re-checked
+// on every later audit (setSafeReused), which flags it loudly if it turns out to be reused.
+function setSafeAddress(addr, reuse, cb) {
   addr = String(addr || "").trim();
   if (!validMx(addr)) { cb({ ok: false, error: "Not a valid Mx address (must start with Mx)." }); return; }
+  if (reuse && reuse.reused) {
+    cb({ ok: false, error: "That address has already signed " + (toInt(reuse.count) || "multiple") + " time(s) — its key is reused. Sweeping your rescued money there would move it onto another exposed key. Use a fresh address from a clean wallet." });
+    return;
+  }
   var localErr = "That address belongs to THIS node. Use an EXTERNAL wallet (a different node/seed) with fresh keys.";
   getAddressSets(function (sets) {
     if (sets.allTracked[addr] === true) { cb({ ok: false, error: localErr }); return; }
@@ -826,7 +939,14 @@ function setSafeAddress(addr, cb) {
         cfgSet("safe_address", addr, function () {
           cfgGet("safe_address", null, function (rb) {
             if (rb !== addr) { cb({ ok: false, error: "Write did NOT persist (keypair storage is failing on this node)." }); return; }
-            logMsg("info", "Safe address set (external) | address:" + addr, function () { cb({ ok: true }); });
+            // Clear any flag left over from a PREVIOUS safe address — it described that address, not this one.
+            setSafeReused(null, function () {
+              cfgSet("safe_reuse_checked", reuse ? "1" : "0", function () {
+                cfgSet("safe_reuse_at", "" + nowMs(), function () {
+                  logMsg("info", "Safe address set (external)" + (reuse ? ", verified clean" : " — reuse check UNVERIFIED, will re-check") + " | address:" + addr, function () { cb({ ok: true, verified: !!reuse }); });
+                });
+              });
+            });
           });
         });
       });
@@ -990,30 +1110,27 @@ function collectStakeNow(coinid, cb) {
         if (!ownsAddress(sets.ownDefault, payout)) { cb({ ok: false, error: "That stake doesn't pay out to this node — it isn't yours to collect." }); return; }
         loadAtRisk(function () {
         if (isAtRisk(payout)) { cb({ ok: false, error: "This stake pays out to an at-risk address — the Guardian rescues it with collect + sweep instead. Set up rescue on the Guardian tab." }); return; }
-        cfgGet("audit_ok", "0", function (okv) {
-          cfgGet("audit_at", "0", function (atv) {
-            var fresh = (okv === "1") && ((nowMs() - toInt(atv)) < AUDIT_FRESH_MS);
-            if (!fresh) { cb({ ok: false, error: "Run a key audit first (Guardian tab → Re-audit), then collect." }); return; }
-            var id = txid("COL");
-            buildAndPost(id, [
-              "txncreate id:" + id,
-              "txninput id:" + id + " coinid:" + coin.coinid,
-              "txnoutput id:" + id + " address:" + payout + " amount:" + outAmt + " tokenid:" + tok + " storestate:false",
-              "txnbasics id:" + id + ";txnpost id:" + id
-            ], function (err) {
-              if (err) {
-                var msg = errMsg(err);
-                if (/pending|READ mode/i.test(msg)) {
-                  markWriteConfirmed(false, function () { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); });
-                  return;
-                }
-                cb({ ok: false, error: msg });
+        auditUsable(function (verdict) {
+          if (!verdict.ok) { cb({ ok: false, error: "Run a key audit first (Guardian tab → Re-audit), then collect." }); return; }
+          var id = txid("COL");
+          buildAndPost(id, [
+            "txncreate id:" + id,
+            "txninput id:" + id + " coinid:" + coin.coinid,
+            "txnoutput id:" + id + " address:" + payout + " amount:" + outAmt + " tokenid:" + tok + " storestate:false",
+            "txnbasics id:" + id + ";txnpost id:" + id
+          ], function (err) {
+            if (err) {
+              var msg = errMsg(err);
+              if (/pending|READ mode/i.test(msg)) {
+                markWriteConfirmed(false, function () { cb({ ok: false, error: "Stuck as a pending request — Future Cash doesn't work in READ mode. Switch it to WRITE in MiniHub, then retry." }); });
                 return;
               }
-              markWriteConfirmed(true, function () {
-                logMsg("info", "Manual collect posted: " + outAmt + " " + tokLabel(tok) + " | stake:" + coinid + " | to:" + payout, function () {
-                  cb({ ok: true, amount: outAmt, tokenid: tok });
-                });
+              cb({ ok: false, error: msg });
+              return;
+            }
+            markWriteConfirmed(true, function () {
+              logMsg("info", "Manual collect posted: " + outAmt + " " + tokLabel(tok) + " | stake:" + coinid + " | to:" + payout, function () {
+                cb({ ok: true, amount: outAmt, tokenid: tok });
               });
             });
           });
@@ -1308,6 +1425,8 @@ function getSnapshot(cb) {
   cfgGet("script_address", null, function (v4) { snap.scriptAddr = v4;
   cfgGet("last_action", null, function (la) { snap.lastAction = la;
   cfgGet("audit_at", null, function (aa) { snap.auditAt = aa ? Number(aa) : null;
+  cfgGet("audit_last_err", "", function (ae) { snap.auditErr = ae || null;
+  cfgGet("safe_reused", "", function (sru) { try { snap.safeReused = sru ? JSON.parse(sru) : null; } catch (e) { snap.safeReused = null; }
   cfgGet("fc_status", "{}", function (stRaw) {
     var st = {}; try { st = JSON.parse(stRaw) || {}; } catch (e) { st = {}; }
     snap.lastTip = (st.lastTip != null) ? st.lastTip : null;
@@ -1320,7 +1439,7 @@ function getSnapshot(cb) {
         cb(snap);
       });
     });
-  }); }); }); }); }); }); }); }); }); });
+  }); }); }); }); }); }); }); }); }); }); }); });
 }
 
 // The node's own FutureCash/Maximize stakes (coins paying out to US), for the Lock-tab list.

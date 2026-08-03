@@ -38,6 +38,7 @@
       <summary>Key audit detail <button class="btn ghost sm" onclick="event.preventDefault();runAudit(true)">Re-audit</button></summary>
       <div id="keyTable" class="keytable"></div>
       <p class="fineprint">Only your PUBLIC keys are sent to the audit service (safe to share). Each leaf key is meant to be used once; signing with it again (key reuse) makes it unsafe to rely on. "At risk" = a payout address whose key was reused, or whose on-chain signatures exceed this node's counter.</p>
+      <p class="fineprint">The audit runs when it's due rather than constantly, and retries by itself if the service is busy. If it can't get through, your previous result stands — it isn't thrown away.</p>
     </details>
 
     <!-- At-risk chooser modal -->
@@ -163,18 +164,21 @@
       <h3>Why there's a Guardian</h3>
       <p class="dim">Minima signs with <b>one-time keys</b> — like a stamp that fades each time you press it. Using the same key twice weakens it. Future Cash checks all your keys before touching your money:</p>
       <ol class="steps">
-        <li><b>Green</b> ("No key-reuse risk") — relax. Matured stakes are collected automatically while the audit is fresh (under 30 minutes — opening this app refreshes it).</li>
+        <li><b>Green</b> ("No key-reuse risk") — relax. Matured stakes are collected automatically.</li>
         <li><b>Orange</b> ("Key-reuse risk") — your money is still yours. The Guardian collects any at-risk stake and immediately moves it to a safe wallet. It just needs you to pick where, once — the app walks you through it.</li>
       </ol>
       <p class="fineprint">Your money can never be stolen at collection time: the blockchain only lets collected coins go to the payout address you chose when locking. Only your PUBLIC keys are ever sent to the audit service — nothing secret.</p>
+      <p class="fineprint">If the audit service can't be reached, collecting <b>carries on</b>. Future Cash keeps your last good result and re-checks your key counters locally on your own node — no internet needed — so a network problem can't strand your money. It only pauses if a key has actually signed again since the last audit, or after 24 hours without one.</p>
+      <p class="fineprint">Future Cash also checks <b>where it sends money</b>, not just where it comes from. Your safe address is verified against the known-reuse database when you set it and re-checked on every audit — because rescuing money onto another exposed key would defeat the point.</p>
     </div>
 
     <div class="panel">
       <h3>My stake matured but nothing happened</h3>
       <ol class="steps">
         <li>App in <b>READ mode</b>? Switch it to WRITE in MiniHub.</li>
-        <li>Audit not fresh? Open the Guardian tab or press <b>Re-audit</b>.</li>
+        <li>Audit not fresh? Open the Guardian tab or press <b>Re-audit</b>. (A failed audit no longer stops collecting on its own — your last good result stays in force.)</li>
         <li>At-risk stake? Rescue must be set up and your <b>vault unlocked</b>.</li>
+        <li>Safe destination flagged <b>REUSED</b>? Rescue of new stakes pauses until you set a fresh one — sweeping there would move your money onto another exposed key.</li>
         <li>Auto-collect off? Press <b>Collect now</b> on the stake itself, or <b>Collect all now</b> on the Guardian tab.</li>
       </ol>
       <p class="fineprint">The Guardian card always shows which one it's waiting on. Nothing is lost by waiting — matured coins stay locked to your payout address until collected.</p>
@@ -182,7 +186,7 @@
 
     <div class="panel">
       <h3>Quick answers</h3>
-      <p class="dim"><b>Do I need to keep the app open?</b> No — the Guardian runs with your node. Just open the app now and then so the audit stays fresh.</p>
+      <p class="dim"><b>Do I need to keep the app open?</b> No — the Guardian runs with your node. Open the app now and then so the audit refreshes, but if you don't, collecting keeps working: the last audit is re-confirmed against your node's own key counters.</p>
       <p class="dim"><b>Someone locked money for me?</b> Install Future Cash, switch it to WRITE, and your Guardian collects it at maturity.</p>
       <p class="dim"><b>What's the Harden panel?</b> If reused addresses are still in your node's change rotation, fresh money keeps landing on them. <b>Sweep</b> coins off, then <b>Retire</b> the address for good, then restart your node. Two minutes.</p>
       <p class="dim"><b>Does "Reset history" delete my stakes?</b> No — it only clears the Activity log. Coins and locks live on the blockchain, untouched.</p>
