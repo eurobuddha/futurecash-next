@@ -12,7 +12,11 @@ var LAST_AUDIT = null;   // {atRisk:[], rows:[], anyRisk, maxReuse, tip}
 var TIP = 0;
 
 function $(id) { return document.getElementById(id); }
-function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+// Escapes quotes too, because several call sites interpolate into ATTRIBUTES (data-filter="…"), where
+// &,<,> alone are not enough. Every value reaching those today is node-derived and hex-shaped, so this
+// is prevention, not a fix — but audit-service strings do reach renderAudit, and the next person to
+// add a field shouldn't have to know which sink is which.
+function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
 function escJs(s) { return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'"); }
 function shortA(s) { s = String(s || ""); return s.length > 18 ? s.slice(0, 10) + "…" + s.slice(-6) : s; }
 function fmtAmt(a) { var n = Number(a); if (isNaN(n)) return String(a); return (n === Math.floor(n)) ? String(n) : n.toFixed(4).replace(/0+$/, "").replace(/\.$/, ""); }
@@ -70,12 +74,23 @@ function boot() {
   var lw = $("lockWhen"); if (lw) lw.min = toLocalInput(new Date());
   updateLockPreview();
   setInterval(refresh, 8000);
-  setInterval(renderRecover, 30000);
+  setInterval(renderRecover, 180000);   // stuck coins don't appear on their own — a 30s poll bought nothing
 }
 
 /* ---------- Recover coins stuck on retired addresses ---------- */
+// Cheap pre-check before the expensive one. listRetiredWithCoins costs `keys action:list` + `scripts`
+// + one `coins address:` PER retired address, and on a hardened node that is dozens of node commands
+// every poll to render a banner that is empty in the normal case. retiredAddrs is the first two of
+// those commands and answers "is there anything to look at at all?" — the same short-circuit
+// detectStrandedForSweep already uses.
 function renderRecover() {
   var el = $("recoverBanner"); if (!el || typeof listRetiredWithCoins !== "function") return;
+  retiredAddrs(function (cands) {
+    if (!cands || !cands.length) { el.className = "hidden"; el.innerHTML = ""; return; }
+    renderRecoverFull(el);
+  });
+}
+function renderRecoverFull(el) {
   listRetiredWithCoins(function (list) {
     var total = 0; (list || []).forEach(function (x) { total += x.coins; });
     if (!total) { el.className = "hidden"; el.innerHTML = ""; return; }
@@ -175,8 +190,21 @@ function fetchKeyAudit(localKeys, dests, cb) {
   if (dests && dests.length) url += "&reuse=" + encodeURIComponent(dests.join(","));
   netGetRetry(url, AUDIT_TRIES, auditDeadline(), function (body, err) {
     if (body && body.keys) { cb(body, null); return; }
-    fetchKeyAuditChunked(pubs, cb);
+    // Only fall back to chunking for the failure the chunking EXISTS for — a URL the proxy won't take.
+    // Chunking a service that is simply down spends 4 more requests × 2 tries against a dead endpoint
+    // (exactly the load this release set out to shed) and then reports a generic "unreachable",
+    // burying the real cause the user needs to see.
+    if (!looksLikeUrlTooLong(err)) { cb(null, err || "no response"); return; }
+    fetchKeyAuditChunked(pubs, function (body2, err2) { cb(body2, body2 ? null : (err2 || err)); });
   });
+}
+// 414 URI Too Long is the honest signal; some proxies answer an oversized request line with 400 or by
+// dropping the connection before any status, so treat those as maybes too. A timeout is NOT one of
+// them — that is a slow or dead server, and chunking it just multiplies the load.
+function looksLikeUrlTooLong(err) {
+  var s = String(err || "");
+  if (/timed out/i.test(s)) return false;
+  return /414|too long|too large|request.?line|header|400/i.test(s) || s === "no response";
 }
 
 // Address -> reuse verdict, from a /keyaudit response that already carries the verdicts inline.
@@ -198,6 +226,12 @@ function fetchKeyAuditChunked(pubs, cb) {
   var out = [], tip = 0, i = 0;
   function nextChunk() {
     if (i >= pubs.length) { cb({ keys: out, archive_tip: tip }, null); return; }
+    // The deadline must bound the CHUNK LOOP, not just the retries inside one chunk. netGetRetry only
+    // consults it before scheduling a retry, so without this the total is (chunks × per-request
+    // timeout) — fine at the 64 keys this app expects, but past AUDIT_STUCK_MS on a node with more,
+    // which lets a second audit start on top of this one. That is the very thing AUDIT_DEADLINE_MS
+    // was introduced to prevent, so enforce it where the loop actually advances.
+    if (Date.now() >= auditDeadline()) { cb(null, "audit timed out"); return; }
     var slice = pubs.slice(i, i + AUDIT_CHUNK); i += AUDIT_CHUNK;
     netGetRetry(AUDIT_API + "?keys=" + encodeURIComponent(slice.join(",")), 2, auditDeadline(), function (body) {
       // Any failed chunk aborts the whole audit. A PARTIAL key set is not a cheaper audit — it is a
@@ -370,8 +404,12 @@ function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, des
     var risk = reused || countRisk;
     if (risk) {
       anyRisk = true;
-      if (u.address) atRiskAddrs.push(u.address);    // store BOTH forms so a hex OR Mx payout matches
-      if (u.miniaddress) atRiskAddrs.push(u.miniaddress);
+      // SHAPE-CHECK EVERYTHING FROM THE AUDIT SERVICE. These strings are persisted to atrisk_addrs and
+      // later interpolated into `scripts address:…` by the guardian, and MDS.cmd chains commands on
+      // ';' — so an unvalidated field here is arbitrary command execution on the user's node driven by
+      // a remote endpoint. validAddr comes from guardian.js; the daemon re-checks at every sink too.
+      if (validAddr(u.address)) atRiskAddrs.push(u.address);    // store BOTH forms so a hex OR Mx payout matches
+      if (validAddr(u.miniaddress)) atRiskAddrs.push(u.miniaddress);
     }
     if (reuseCount > maxReuse) maxReuse = reuseCount;
     rows.push({ i: i + 1, addr: u.miniaddress || u.address || "(n/a)", local: local, sigs: sigs, risk: risk, reused: reused, reuseCount: reuseCount });

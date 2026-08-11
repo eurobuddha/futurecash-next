@@ -52,6 +52,7 @@ var KNOWN_FC_ADDRESSES = ["0xEA8823992AB3CEBBA855D68006F0D05B0C4838FE55885375837
 /* ----- Module state ----- */
 var g_busy = false;
 var g_busyAt = 0;
+var g_gen = 0;          // reconcile generation — see reconcile(). A pass only posts while it is current.
 var g_seq = 0;
 var notifyOn = true;
 var g_fcCoins = {};
@@ -82,6 +83,13 @@ function canonAddr(a) {
   return "x" + a.toLowerCase();
 }
 function validMx(s) { return /^M[xX][0-9A-Za-z]{30,100}$/.test(String(s || "")); }
+function validHexAddr(s) { return /^0x[0-9a-fA-F]{2,}$/.test(String(s || "")); }
+// The ONLY shapes allowed to reach a command string. MDS.cmd chains on ';' (buildAndPost relies on
+// it: "txnbasics id:X;txnpost id:X"), so any unvalidated value interpolated into a command is
+// arbitrary command execution on the user's node. Addresses reach us from the node (trusted) but ALSO
+// from the remote audit service via atrisk_addrs (NOT trusted — it is a third-party HTTP endpoint the
+// user is told only ever sees public keys). Gate every one of them at the same choke point.
+function validAddr(s) { return validHexAddr(s) || validMx(s); }
 function coinOutAmount(coin) { return isMinima(coin.tokenid) ? coin.amount : coin.tokenamount; }
 function getState(coin, port) {
   try { var v = MDS.util.getStateVariable(coin, port); if (v !== undefined && v !== null) return v; } catch (e) {}
@@ -152,7 +160,9 @@ function loadAtRisk(cb) {
   cfgGet("atrisk_addrs", "[]", function (raw) {
     var arr = []; try { arr = JSON.parse(raw); } catch (e) { arr = []; }
     g_atRisk = {};
-    if (isArr(arr)) for (var i = 0; i < arr.length; i++) { if (arr[i]) g_atRisk[canonAddr(arr[i])] = true; }
+    // Shape-check on the way IN as well as at every sink: this list is written by the page from the
+    // remote audit service's response, and downstream it is fed to `scripts address:` lookups.
+    if (isArr(arr)) for (var i = 0; i < arr.length; i++) { if (validAddr(arr[i])) g_atRisk[canonAddr(arr[i])] = true; }
     // ALSO flag the node's own RETIRED addresses (script-row key nulled to 0x00) as at-risk. The page
     // audit only checks the 64 DEFAULT addresses, so a retired (non-default) reused address is invisible
     // to it — a stake paying out there would be bare-collected onto a reused (at-risk) address the guardian
@@ -414,6 +424,7 @@ function hasOwnKey(s) {
 function ownsAddress(ownObj, addr) { if (!addr) return false; return ownObj[canonAddr(addr)] === true; }
 
 function addressIsLocal(addr, cb) {
+  if (!validAddr(addr)) { cb(false); return; }
   mcmd("scripts address:" + addr, function (r) {
     var arr = (r && isArr(r.response)) ? r.response : ((r && r.response && r.response.address) ? [r.response] : []);
     for (var i = 0; i < arr.length; i++) {
@@ -423,12 +434,25 @@ function addressIsLocal(addr, cb) {
   });
 }
 
-function coinIsUnspent(coinid, cb) {
+// cb("unspent" | "spent" | "gone" | "unknown").
+//
+// "gone" (the node has no record of the coin at all) is NOT the same as "spent", and conflating the
+// two is how a routine reorg turned into a false theft alarm: a spent coin stays in the coin DB, so a
+// coin that has VANISHED was reorged out, not spent by anyone. Callers that only need liveness use
+// coinIsUnspent below; callers that raise alarms must tell the two apart.
+// No shape guard here on purpose: every coinid reaching this comes from the node's own responses or
+// from our work tables, so there is nothing to defend against — while a guard that guessed the format
+// wrong would fail CLOSED and stall sweep reconciliation silently. The one coinid that arrives from
+// outside is collectStakeNow's, and it is checked there.
+function coinState(coinid, cb) {
   mcmd("coins coinid:" + coinid, function (r) {
-    if (!r || r.status !== true || !isArr(r.response)) { cb(true); return; }
-    if (!r.response.length) { cb(false); return; }
-    cb(!(r.response[0] && r.response[0].spent === true));
+    if (!r || r.status !== true || !isArr(r.response)) { cb("unknown"); return; }
+    if (!r.response.length) { cb("gone"); return; }
+    cb((r.response[0] && r.response[0].spent === true) ? "spent" : "unspent");
   });
+}
+function coinIsUnspent(coinid, cb) {
+  coinState(coinid, function (st) { cb(st !== "spent" && st !== "gone"); });   // "unknown" => assume unspent (fail safe)
 }
 function vaultLocked(cb) { mcmd("status", function (r) { var resp = (r && r.response) ? r.response : {}; cb(resp.locked === true); }); }
 function rowExists(table, col, val, cb) {
@@ -473,7 +497,35 @@ function looksLikeFutureCash(c) {
   return /^[0-9]+$/.test(String(s1));   // port 1 must be a plain decimal block number
 }
 
-function detectFutureCash(tip, ownObj, fcAddrList, cb) {
+// Detection scans `coins relevant:true` ONLY, and that is deliberate — it is how classic 2.7.1 has
+// always worked (futurecash_src/AppContext.tsx getCoins). We register the contract with
+// trackall:false, so core keeps a stake coin ONLY when one of its state variables is an address this
+// node tracks (TxPoWTreeNode.checkRelevant) — i.e. only when state port 2 pays out to US. Core's
+// relevance filter IS the ownership filter, and it runs before the coin ever reaches this app.
+//
+// Earlier versions ALSO scanned `coins address:<contract>` directly. `coins` with an address: filter
+// reads getAllCoins() (coins.java only hard-sets relevant when NO filter is given), so it bypasses
+// relevance — and since every FutureCash/Maximize user on the chain shares this one contract address,
+// the only coins it can add are ones that failed checkRelevant, i.e. ones that are NOT ours. It could
+// never contribute a stake the relevant scan had missed. Dropping it costs nothing and saves a
+// coins-query per contract address per block.
+//
+// MEASURED on node 4446 (contract row track:false, 47 stakes at the contract): all 33 stakes paying
+// out to that node were present in `coins relevant:true` — none missed.
+//
+// BUT — and this is why ownsAddress below is still LOAD-BEARING, not defence-in-depth — the same
+// measurement found 14 STRANGERS' stakes sitting in that node's relevant set, payouts belonging to
+// addresses it has never held. Relevance is stamped when the BLOCK IS PROCESSED (checkRelevant writes
+// mRelevantMMRCoins) and is never re-evaluated afterwards, so every stake that arrived while this node
+// still registered the contract with trackall:true stays relevant for good. Flipping the flag — which
+// registerFcScript now repairs — only stops NEW ones. On any node that ever ran <=3.1.20, foreign
+// stakes keep turning up in the relevant scan, so the ownership check is the only thing separating
+// them from the user's burn (see hasOwnKey, and purgeForeignRows for the cleanup). Only a resync,
+// which rebuilds the tree against the current wallet, clears them out.
+//
+// The contract address is still resolved (fcScriptAddress) for CREATING stakes, and still scanned by
+// addressHasStakes, where over-detection is the safe direction (see there).
+function detectFutureCash(tip, ownObj, cb) {
   g_fcCoins = {};
   var processed = {};
   function handleCoin(c, idx, next) {
@@ -493,7 +545,13 @@ function detectFutureCash(tip, ownObj, fcAddrList, cb) {
           // REORG re-detect: this ORIGINAL FutureCash coin is unspent again (it reached here, and
           // spent coins are filtered out). If we'd recorded it collected, a reorg reversed the collect
           // — re-arm it so it gets collected/swept again instead of being stuck 'done'.
-          msql("UPDATE fc_collect SET status='DETECTED', updated=" + nowMs() + " WHERE fc_coinid=" + q(c.coinid) + " AND (status='COLLECTED' OR status='COLLECTED_SAFE')", function () { next(); });
+          //
+          // SWEEP_QUEUED belongs in this list. We post sweeps at SWEEP_CONFIRM_DEPTH=0 (deliberately —
+          // minimal time on an exposed key), so acting inside the reorg window is the DESIGNED case,
+          // not an exotic one. Omitting it meant a reorg between collect and sweep left the row stuck
+          // SWEEP_QUEUED forever: collectMatured only selects DETECTED, so the stake sat matured in the
+          // contract and the guardian never touched it again — silently, which is the worst version.
+          msql("UPDATE fc_collect SET status='DETECTED', updated=" + nowMs() + " WHERE fc_coinid=" + q(c.coinid) + " AND (status='COLLECTED' OR status='COLLECTED_SAFE' OR status='SWEEP_QUEUED')", function () { next(); });
         });
       } else {
         var tok = c.tokenid, outAmt = coinOutAmount(c);
@@ -506,14 +564,7 @@ function detectFutureCash(tip, ownObj, fcAddrList, cb) {
   }
   mcmd("coins relevant:true", function (r1) {
     var arr1 = (r1 && isArr(r1.response)) ? r1.response : [];
-    eachSeries(arr1, handleCoin, function () {
-      eachSeries(fcAddrList, function (sa, ai, nextAddr) {
-        mcmd("coins address:" + sa, function (r2) {
-          var arr2 = (r2 && isArr(r2.response)) ? r2.response : [];
-          eachSeries(arr2, handleCoin, function () { nextAddr(); });
-        });
-      }, function () { cb(); });
-    });
+    eachSeries(arr1, handleCoin, function () { cb(); });
   });
 }
 
@@ -538,10 +589,12 @@ function getFcScanAddresses(cb) {
 //     address. So waiting for a fresh audit is strictly safer (and cheaper) than sweeping it to the
 //     safe "just in case", which relocated fine funds off-node and burned a tx.
 // A collect spends no key of ours (the contract pins the destination); the sweep is the only signature.
-function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, ownDefault, cb) {
+function collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep, ownDefault, isCurrent, cb) {
   msql("SELECT * FROM fc_collect WHERE status='DETECTED'", function (r) {
     var rows = (r && r.rows) || [];
     eachSeries(rows, function (row, idx, next) {
+      // Superseded by a newer reconcile pass (see reconcile) — stop posting, let the new pass own it.
+      if (isCurrent && !isCurrent()) { next(); return; }
       // Ownership is re-checked HERE, not just at detect time. Detection filters what goes IN, but a
       // row already in the table would otherwise stay actionable forever — and 3.1.20 and earlier
       // admitted stakes that were never ours (see hasOwnKey). Never post for a payout we don't own.
@@ -678,10 +731,11 @@ function detectStrandedForSweep(tip, cb) {
   });
 }
 
-function sweepPending(tip, safe, cb) {
+function sweepPending(tip, safe, isCurrent, cb) {
   msql("SELECT * FROM fc_sweep WHERE status='PENDING'", function (r) {
     var rows = (r && r.rows) || [];
     eachSeries(rows, function (row, idx, next) {
+      if (isCurrent && !isCurrent()) { next(); return; }   // superseded pass — see reconcile
       // Sign with the payout address's REAL key (extracted from its SIGNEDBY script), not publickey:auto
       // — auto reads the script-row pubkey, which retire nulls to 0x00, so it can't sign a retired
       // address. The explicit key is still in the keys table and works whether or not it was retired.
@@ -709,12 +763,27 @@ function sweepPending(tip, safe, cb) {
   });
 }
 
+// Look the safe up by its HEX form when we have one. safe_address stores the Mx, but in samenode mode
+// — the only mode this verification runs in — clean_addr holds {mx,hex} for the very same address, so
+// the exact node-native form is available. It matters because of the failure asymmetry below: a query
+// that ERRORS is inconclusive (ok:false → eventually "unverified", benign), but a query that succeeds
+// and returns nothing is read as evidence of theft (→ TAKEN). Never let an address-form mismatch be
+// the difference between those two.
+function safeLookupAddr(safe, cb) {
+  if (g_safeMode !== "samenode") { cb(safe); return; }
+  cfgGet("clean_addr", null, function (raw) {
+    var blob = null; try { blob = raw ? JSON.parse(raw) : null; } catch (e) { blob = null; }
+    if (blob && blob.hex && validHexAddr(blob.hex) && blob.mx && canonAddr(blob.mx) === canonAddr(safe)) { cb(blob.hex); return; }
+    cb(safe);
+  });
+}
 function outputArrivedAtSafe(safe, row, cb) {
   msql("SELECT note FROM fc_sweep", function (nr) {
     if (!nr || nr.status !== true || !isArr(nr.rows)) { cb({ ok: false, coinid: null }); return; }
     var used = {}, nrows = nr.rows;
     for (var k = 0; k < nrows.length; k++) { var nv = nrows[k].NOTE; if (nv != null && nv !== "") used[String(nv)] = true; }
-    mcmd("coins address:" + safe + " tokenid:" + row.TOKENID, function (r) {
+    safeLookupAddr(safe, function (lookup) {
+    mcmd("coins address:" + lookup + " tokenid:" + row.TOKENID, function (r) {
       if (!r || r.status !== true || !isArr(r.response)) { cb({ ok: false, coinid: null }); return; }
       var arr = r.response;
       for (var i = 0; i < arr.length; i++) {
@@ -732,6 +801,7 @@ function outputArrivedAtSafe(safe, row, cb) {
       }
       cb({ ok: true, coinid: null });
     });
+    });
   });
 }
 
@@ -744,7 +814,20 @@ function reconcileSweeps(tip, safe, cb) {
   msql("SELECT * FROM fc_sweep WHERE status='SWEEP_POSTED'", function (r) {
     var rows = (r && r.rows) || [];
     eachSeries(rows, function (row, idx, next) {
-      coinIsUnspent(row.COINID, function (unspent) {
+      coinState(row.COINID, function (st) {
+        // REORG: the collected coin we were sweeping no longer exists, so the collect that created it
+        // was rolled back. Nothing was swept and nothing was stolen — drop the sweep row and let
+        // detectFutureCash re-arm the stake (it re-detects the original coin as unspent and resets the
+        // fc_collect row to DETECTED). Marking this SWEPT, as the old !unspent branch did, both lost
+        // the stake and — in samenode mode, where verification runs — raised TAKEN: "your old key may
+        // be compromised", the loudest alarm in the app, fired by an ordinary shallow reorg.
+        if (st === "gone") {
+          msql("DELETE FROM fc_sweep WHERE coinid=" + q(row.COINID), function () {
+            logMsg("warn", "Sweep abandoned — the collected coin was rolled back by a chain reorg; the stake will be collected again | coin:" + row.COINID + " | on:" + row.ADDRESS, function () { next(); });
+          });
+          return;
+        }
+        var unspent = (st !== "spent");
         if (!unspent) {
           function markSwept(outCoinid) {
             var noteSql = outCoinid ? (", note=" + q(outCoinid)) : "";
@@ -836,8 +919,18 @@ function purgeForeignRows(cb) {
 /* ----- Reconcile pass ----- */
 function reconcile(tip) {
   if (g_busy && (nowMs() - g_busyAt) < 120000) return;
+  // The 120s escape hatch above is deliberate — a pass wedged on a callback that never fires must not
+  // deadlock the daemon for good. But it let the new pass run ALONGSIDE the old one rather than
+  // instead of it, and both start from `SELECT … WHERE status='DETECTED'`: for any row the old pass
+  // had not yet flipped to *_POSTED, both would post, double-spending the same coin (one post fails
+  // and logs an alarming error the user can do nothing about). We can't cancel an in-flight callback
+  // chain, so instead every pass carries a generation and stops POSTING as soon as it is superseded;
+  // the stale pass just unwinds harmlessly. Row-level state still guards everything already posted.
+  g_gen++;
+  var myGen = g_gen;
+  function current() { return myGen === g_gen; }
   g_busy = true; g_busyAt = nowMs(); g_vaultLocked = false;
-  function finish() { writeStatus(tip, function () { g_busy = false; }); }
+  function finish() { writeStatus(tip, function () { if (current()) g_busy = false; }); }
 
   cfgSet("last_tip", "" + tip, function () {
     ensureTables(function () {
@@ -852,9 +945,8 @@ function reconcile(tip) {
               cfgGet("enabled", "0", function (ev) {
                 var rescueEnabled = (ev === "1");
                 cfgGet("safe_address", null, function (safe) {
-                  getFcScanAddresses(function (fcAddrs) {
-                    getAddressSets(function (sets) {
-                      detectFutureCash(tip, sets.ownDefault, fcAddrs, function () {
+                  getAddressSets(function (sets) {
+                    detectFutureCash(tip, sets.ownDefault, function () {
                         // A SAFE bare-collect requires a fresh, successful audit (else we can't trust the
                         // payout is safe). Rescue (collect+sweep) requires a usable safe address AND an
                         // unlocked vault, checked BEFORE collecting so an at-risk/unknown coin is only
@@ -869,12 +961,12 @@ function reconcile(tip) {
                           // clean destination beats relocating money onto another exposed key.
                           var badSafe = safeIsReused(safe);
                           function proceed(canSweep) {
-                            collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep && !badSafe, sets.ownDefault, function () {
+                            collectMatured(tip, autoCollectSafe, rescueEnabled, auditFresh, canSweep && !badSafe, sets.ownDefault, current, function () {
                               reconcileCollects(tip, function () {
                                 detectCollectedForSweep(tip, function () {
                                   function afterStranded() {
                                     function afterSweep() { reconcileSweeps(tip, safe, function () { finish(); }); }
-                                    if (canSweep) sweepPending(tip, safe, afterSweep);
+                                    if (canSweep) sweepPending(tip, safe, current, afterSweep);
                                     else afterSweep();
                                   }
                                   // Only hunt stranded coins when we can actually sweep them (usable safe + unlocked).
@@ -894,7 +986,6 @@ function reconcile(tip) {
                         });
                       });
                     });
-                  });
                 });
               });
             });
@@ -1018,7 +1109,7 @@ function setSafeSameNode(cb) {
 // and speed is the protection. Naturally idempotent (spent coins don't reappear). User-initiated
 // (needs WRITE). cb({ok:true, swept, dest} | {ok:false, error}).
 function sweepAddressToClean(reusedAddr, cb) {
-  if (!/^0x[0-9a-fA-F]+$/.test(reusedAddr) && !validMx(reusedAddr)) { cb({ ok: false, error: "Invalid address." }); return; }
+  if (!validAddr(reusedAddr)) { cb({ ok: false, error: "Invalid address." }); return; }
   scriptRowFor(reusedAddr, function (s) {
     if (!s) { cb({ ok: false, error: "Address not found on this node." }); return; }
     var mine = (s.publickey && s.publickey !== "0x00") || (s.script && /SIGNEDBY/i.test(s.script));
@@ -1091,6 +1182,7 @@ function setNotify(on, cb) { cfgSet("notify", on ? "1" : "0", function () { if (
 // marks its row COLLECTED. cb({ok, amount, tokenid}|{ok:false, error}).
 function collectStakeNow(coinid, cb) {
   if (!coinid) { cb({ ok: false, error: "No stake specified." }); return; }
+  if (!validHexAddr(coinid)) { cb({ ok: false, error: "Not a valid coin id." }); return; }   // page input → command string
   mcmd("block", function (b) {
     var tip = (b && b.response && parseInt(b.response.block, 10)) || 0;
     mcmd("coins coinid:" + coinid, function (r) {
@@ -1164,7 +1256,12 @@ function setAtRiskAddrs(addrArray, cb) {
 // to `payoutHex` (a 0x address — the caller resolves it, e.g. from getaddress for self, or
 // checkaddress for a recipient Mx). cb({ok}|{ok:false,error}).
 function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
+  // Shape-check the RAW string, then send that same string — same decimal pattern classic 2.7.1 uses
+  // (futurecash_src Future/index.tsx isNumber). `Number(amount) > 0` alone accepted "0x10" (=16) and
+  // "Infinity", which then reached the node verbatim; converting to a Number instead would mangle a
+  // large amount into exponential notation ("1e+21"), which the node rejects. Validate, send verbatim.
   var amt = Number(amount), blk = parseInt(blocks, 10);
+  if (!/^[0-9]+(\.[0-9]+)?$/.test(String(amount == null ? "" : amount).trim())) { cb({ ok: false, error: "Enter a positive amount." }); return; }
   if (!(amt > 0)) { cb({ ok: false, error: "Enter a positive amount." }); return; }
   if (!(blk > 0)) { cb({ ok: false, error: "Pick a maturity time in the future." }); return; }
   if (!/^0x[0-9a-fA-F]{2,}$/.test(String(payoutHex || ""))) { cb({ ok: false, error: "Payout address unresolved." }); return; }
@@ -1202,6 +1299,7 @@ function createFutureCash(amount, tokenid, blocks, payoutHex, maturityMs, cb) {
 
 // Read one scripts row for an address (response is a single object when queried by address).
 function scriptRowFor(addr, cb) {
+  if (!validAddr(addr)) { cb(null); return; }   // see validAddr — this is a command-injection choke point
   mcmd("scripts address:" + addr, function (r) {
     var resp = r && r.response;
     var s = (resp && !isArr(resp)) ? resp : (isArr(resp) && resp.length ? resp[0] : null);
@@ -1217,6 +1315,7 @@ function listReusedDefaults(cb) {
     if (!isArr(arr)) arr = [];
     var out = [], seen = {};
     eachSeries(arr, function (a, idx, next) {
+      if (!validAddr(a)) { next(); return; }   // remote-sourced list — never build a command from it unchecked
       scriptRowFor(a, function (s) {
         if (!s || !s.address) { next(); return; }
         var key = String(s.address).toLowerCase();
@@ -1251,6 +1350,11 @@ function countDefaults(cb) {
 
 // Does any FutureCash/Maximize stake (pending or matured, unspent) pay out to this address? If so it
 // must NOT be retired — collecting it would deposit funds here, and a retired address can't be swept.
+//
+// This one DOES keep the contract-address scan that detectFutureCash/listStakes dropped, and the
+// asymmetry is the point: this is a REFUSAL gate, so over-detecting costs the user a retire they
+// could have had, while under-detecting strands real funds on a nulled key. Scanning wider is the
+// safe direction here, and it is user-initiated rather than per-block, so the cost is irrelevant.
 function addressHasStakes(payoutAddr, cb) {
   // Resolve to the hex form first: stake payouts (state port 2) are stored hex, and canonAddr can't
   // bridge hex<->Mx, so an Mx-form caller would otherwise false-negative this fund-safety gate.
@@ -1444,30 +1548,28 @@ function getSnapshot(cb) {
 
 // The node's own FutureCash/Maximize stakes (coins paying out to US), for the Lock-tab list.
 // cb({tip, stakes:[{coinid, payout, amount, tokenid, matureBlock, ready}]}).
+// Relevant-only, for the same reason as detectFutureCash — a stake paying out to us is relevant by
+// construction, and the contract-address scan could only ever add other people's.
 function listStakes(cb) {
   mcmd("block", function (b) {
     var tip = (b && b.response && parseInt(b.response.block, 10)) || 0;
-    getFcScanAddresses(function (fcAddrs) {
-      getAddressSets(function (sets) {
-        var seen = {}, out = [];
-        function scan(arr) {
-          if (!isArr(arr)) return;
-          for (var i = 0; i < arr.length; i++) {
-            var c = arr[i];
-            if (!c || !c.coinid || seen[c.coinid] || c.spent === true || !looksLikeFutureCash(c)) continue;
-            var payout = getState(c, 2);
-            if (!ownsAddress(sets.ownDefault, payout)) continue;   // only stakes paying to US
-            seen[c.coinid] = true;
-            var mb = toInt(getState(c, 1));
-            out.push({ coinid: c.coinid, payout: payout, amount: coinOutAmount(c), tokenid: c.tokenid, matureBlock: mb, ready: (mb <= tip) });
-          }
+    getAddressSets(function (sets) {
+      var seen = {}, out = [];
+      function scan(arr) {
+        if (!isArr(arr)) return;
+        for (var i = 0; i < arr.length; i++) {
+          var c = arr[i];
+          if (!c || !c.coinid || seen[c.coinid] || c.spent === true || !looksLikeFutureCash(c)) continue;
+          var payout = getState(c, 2);
+          if (!ownsAddress(sets.ownDefault, payout)) continue;   // only stakes paying to US
+          seen[c.coinid] = true;
+          var mb = toInt(getState(c, 1));
+          out.push({ coinid: c.coinid, payout: payout, amount: coinOutAmount(c), tokenid: c.tokenid, matureBlock: mb, ready: (mb <= tip) });
         }
-        mcmd("coins relevant:true", function (r1) {
-          scan(r1 && r1.response);
-          eachSeries(fcAddrs, function (sa, idx, next) {
-            mcmd("coins address:" + sa, function (r2) { scan(r2 && r2.response); next(); });
-          }, function () { cb({ tip: tip, stakes: out }); });
-        });
+      }
+      mcmd("coins relevant:true", function (r1) {
+        scan(r1 && r1.response);
+        cb({ tip: tip, stakes: out });
       });
     });
   });
