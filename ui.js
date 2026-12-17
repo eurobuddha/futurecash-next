@@ -14,7 +14,8 @@ var TIP = 0;
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
 function escJs(s) { return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'"); }
-function shortA(s) { s = String(s || ""); return s.length > 18 ? s.slice(0, 10) + "…" + s.slice(-6) : s; }
+// Addresses are always shown in full: a shortened one cannot be pasted into a wallet or explorer.
+function fullA(s) { return String(s || ""); }
 function fmtAmt(a) { var n = Number(a); if (isNaN(n)) return String(a); return (n === Math.floor(n)) ? String(n) : n.toFixed(4).replace(/0+$/, "").replace(/\.$/, ""); }
 function maturesInText(block, tip) {
   var blocks = Math.max(0, (block || 0) - (tip || 0)), mins = Math.round(blocks * 50 / 60);
@@ -80,7 +81,7 @@ function renderRecover() {
     var total = 0; (list || []).forEach(function (x) { total += x.coins; });
     if (!total) { el.className = "hidden"; el.innerHTML = ""; return; }
     el.className = "recover-banner";
-    var addrs = (list || []).map(function (x) { return esc(shortA(x.addr)) + " · " + x.coins + " coin" + (x.coins === 1 ? "" : "s"); }).join("<br>");
+    var addrs = (list || []).map(function (x) { return esc(fullA(x.addr)) + " · " + x.coins + " coin" + (x.coins === 1 ? "" : "s"); }).join("<br>");
     el.innerHTML = '<div class="rb-t">⚠ ' + total + ' coin' + (total === 1 ? "" : "s") + ' stuck on retired addresses</div>'
       + '<div class="rb-d">Retiring nulled those addresses’ keys, so normal sends can’t spend them (this also blocks other apps from sending). Recover moves them to your clean address using each address’s real key.</div>'
       + '<pre class="rb-addrs">' + addrs + '</pre>'
@@ -419,22 +420,33 @@ function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, des
 function renderAudit() {
   var el = $("auditStatus");
   if (!LAST_AUDIT) { if (el) { el.className = "audit-status"; } return; }
+  // Derived from the rows (not stored) so a verdict saved by an older version renders the same way.
+  var rows = LAST_AUDIT.rows || [];
+  var anyReused = rows.some(function (r) { return r.reused; });
+  var multi = rows.filter(function (r) { return !r.reused && r.sigs >= 2; }).length;
   if (el) {
     if (LAST_AUDIT.badDest) {
       // Loudest state in the app: the place we sweep RESCUED money to is itself a reused address.
       // Ranked above key-reuse risk because it breaks the escape route, not just the front door.
       el.className = "audit-status show err";
-      el.textContent = "⚠ Your safe destination " + shortA(LAST_AUDIT.badDest.addr) + " is a REUSED address (signed ×"
+      el.textContent = "⚠ Your safe destination " + fullA(LAST_AUDIT.badDest.addr) + " is a REUSED address (signed ×"
         + LAST_AUDIT.badDest.count + "). Rescuing there would move your money onto another exposed key — set a fresh safe address on the Guardian tab.";
     } else if (LAST_AUDIT.anyRisk) {
-      var sev = LAST_AUDIT.maxReuse > 3 ? "err" : "warn";
-      el.className = "audit-status show " + sev;
-      el.textContent = "⚠ Key-reuse risk detected" + (LAST_AUDIT.maxReuse ? " (reused ×" + LAST_AUDIT.maxReuse + ")" : "") + ". At-risk stakes must be swept to a safe wallet.";
+      // Red at ANY count: one re-use is enough to forge (29,500 MINIMA stolen this way 2026-12-16).
+      el.className = "audit-status show err";
+      el.textContent = anyReused
+        ? "⛔ Key re-use detected — move these funds now" + (LAST_AUDIT.maxReuse ? " (worst case: re-used ×" + LAST_AUDIT.maxReuse + ")" : "")
+          + ". One re-use is enough to forge: the earlier signatures are public in block-explorer archives, and on 16 Dec 2026 a matured FutureCash stake was stolen from an address whose leaf had been re-used just once. At-risk stakes are collected and swept to your safe wallet; move every other fund on the affected addresses to a wallet from a brand-new seed."
+        : "⚠ Key-reuse risk detected: the chain shows more signatures than this node's key counter. At-risk stakes must be swept to a safe wallet.";
     } else if (!LAST_AUDIT.full) {
       // Partial audit (reuse DB unreachable): we can't fully clear you, so auto-collect of "safe"
       // stakes stays paused — but the at-risk sweep still runs on whatever risk we did see.
       el.className = "audit-status show warn";
       el.textContent = "Audit incomplete (reuse database unreachable). Safe auto-collect is paused until a full audit succeeds; at-risk rescue is unaffected.";
+    } else if (multi) {
+      // 2+ signatures are never green: the witness archive cannot see every past signature.
+      el.className = "audit-status show warn";
+      el.textContent = "⚠ Address signed more than once — not proven safe. " + multi + " of your addresses have signed in 2 or more blocks. That is safe only if every signature used a fresh one-time leaf. The witness archive found no leaf signed twice, but it cannot see every past signature (nothing before Aug 2024). If this seed was ever restored with too low a keyuses, run on two devices, or rolled back, treat it as re-used and move the funds to a brand-new seed.";
     } else {
       el.className = "audit-status show ok";
       el.textContent = "✓ No key-reuse risk. Your matured stakes can be collected safely.";
@@ -445,9 +457,11 @@ function renderAudit() {
   if (box && LAST_AUDIT.rows) {
     var h = '<table class="keys"><tr><th>#</th><th>Address</th><th>Node uses</th><th>On-chain</th><th>Status</th></tr>';
     LAST_AUDIT.rows.forEach(function (r) {
-      var cls = r.reused ? (r.reuseCount > 3 ? "risk" : "warn") : (r.risk ? "warn" : "");
-      var chip = r.reused ? ("RE-USED ×" + r.reuseCount) : (r.risk ? "AT RISK" : "ok");
-      h += '<tr class="' + cls + '"><td>' + r.i + '</td><td class="mono">' + esc(shortA(r.addr)) + '</td><td>' + r.local + '</td><td>' + r.sigs + '</td><td>' + chip + '</td></tr>';
+      // re-use (red) > at risk (red) > signed 2+ times (amber, never green) > ok
+      var cls = r.reused || r.risk ? "risk" : (r.sigs >= 2 ? "warn" : "");
+      var chip = r.reused ? ("RE-USED ×" + r.reuseCount) : r.risk ? "AT RISK"
+        : r.sigs >= 2 ? ("USED ×" + r.sigs) : r.sigs === 1 ? "USED 1" : "UNUSED";
+      h += '<tr class="' + cls + '"><td>' + r.i + '</td><td class="mono">' + esc(fullA(r.addr)) + '</td><td>' + r.local + '</td><td>' + r.sigs + '</td><td>' + chip + '</td></tr>';
     });
     h += '</table>';
     box.innerHTML = h;
@@ -469,7 +483,7 @@ function renderHarden() {
     actives.forEach(function (x) {
       var empty = (x.coins === 0);
       if (empty) readyCount++;
-      h += '<div class="retire-row"><div class="retire-a"><div class="mono">' + esc(shortA(x.mx || x.addr)) + '</div>'
+      h += '<div class="retire-row"><div class="retire-a"><div class="mono">' + esc(fullA(x.mx || x.addr)) + '</div>'
         + (empty ? '<div class="dim2">empty · ready to retire</div>' : '<div class="warn-text">holds ' + x.coins + ' coin(s) — sweep them off first</div>')
         + '</div>'
         + (empty ? '<button class="btn danger sm" onclick="retireOne(\'' + escJs(x.addr) + '\')">Retire</button>' : '<button class="btn ok sm" onclick="sweepAddr(\'' + escJs(x.addr) + '\')">Sweep</button>')
@@ -494,7 +508,7 @@ function sweepAddr(addr) {
   if (!confirm("Sweep every coin off this reused address to a fresh clean address on THIS node?\n\nIt signs once with the reused key to move them — recommended, since the address has already been reused. No coins leave your node.")) return;
   toast("Sweeping to a clean address…");
   sweepAddressToClean(addr, function (r) {
-    if (r && r.ok) toast("Swept " + (r.swept || 0) + " coin(s) → clean " + shortA(r.dest || "") + ". You can retire it now.");
+    if (r && r.ok) toast("Swept " + (r.swept || 0) + " coin(s) → clean " + fullA(r.dest || "") + ". You can retire it now.");
     else toast((r && r.error) || "Sweep failed", true);
     renderHarden();
   });
@@ -579,7 +593,7 @@ function renderDash(s) {
   }
   var riskAction = '';
   if (riskN || (LAST_AUDIT && LAST_AUDIT.anyRisk)) {
-    var destTxt = s.safe ? (esc(shortA(s.safe)) + (s.safeMode === "samenode" ? " · this node" : " · external")) : "not set";
+    var destTxt = s.safe ? (esc(fullA(s.safe)) + (s.safeMode === "samenode" ? " · this node" : " · external")) : "not set";
     // The destination itself has been flagged by the reuse DB. Say so here as well as in the audit
     // banner — this is the card the user acts on, and rescue of NEW at-risk stakes is paused.
     if (s.safeReused) {
@@ -666,7 +680,7 @@ function useSameNodeSafe() {
     if (!r || !r.ok) { msg.className = "inline-msg err"; msg.textContent = (r && r.error) || "Couldn't set up a same-node address."; return; }
     setRescueEnabled(true, function (r2) {
       if (!r2 || !r2.ok) { msg.className = "inline-msg err"; msg.textContent = (r2 && r2.error) || "Couldn't enable rescue."; return; }
-      msg.className = "inline-msg ok"; msg.textContent = "Rescue ON → fresh clean address on this node (" + shortA(r.address) + "). At-risk stakes will be collected + swept there.";
+      msg.className = "inline-msg ok"; msg.textContent = "Rescue ON → fresh clean address on this node (" + fullA(r.address) + "). At-risk stakes will be collected + swept there.";
       $("flowA").classList.add("hidden");
       refresh();
     });
@@ -725,13 +739,13 @@ function refreshPayoutInfo() {
   var el = $("payoutInfo"); if (!el) return;
   if ($("lockTo").value === "someone") {
     var mx = ($("lockRecipient").value || "").trim();
-    el.textContent = mx ? ("↳ pays to " + shortA(mx)) : "↳ enter the recipient's Mx address";
+    el.textContent = mx ? ("↳ pays to " + fullA(mx)) : "↳ enter the recipient's Mx address";
     return;
   }
   el.textContent = "↳ resolving your safe address…";
   if (typeof getOrMintCleanAddr !== "function") return;
   getOrMintCleanAddr(function (r) {
-    if (r && r.ok) el.textContent = "↳ pays to your safe address " + shortA(r.mx) + " (this node)";
+    if (r && r.ok) el.textContent = "↳ pays to your safe address " + fullA(r.mx) + " (this node)";
     else el.textContent = "↳ couldn't get a safe address" + (r && r.error ? " — " + r.error : "");
   });
 }
@@ -775,18 +789,18 @@ function doLock() {
   }
   if (to === "someone") {
     var rcp = ($("lockRecipient").value || "").trim();
-    if (/^0x[0-9a-fA-F]{2,}$/.test(rcp)) { withPayoutChecked(rcp, shortA(rcp)); return; }   // already a 0x address
+    if (/^0x[0-9a-fA-F]{2,}$/.test(rcp)) { withPayoutChecked(rcp, fullA(rcp)); return; }   // already a 0x address
     if (!/^M[xX][0-9A-Za-z]+$/.test(rcp)) { fail("Enter the recipient's Mx (or 0x) address."); return; }
     MDS.cmd("checkaddress address:" + rcp, function (r) {
       var resp = r && r.response;                                          // checkaddress hex is under "0x" (or "original")
       var hex = resp && (resp["0x"] || resp.original || resp["0xaddress"] || resp.address);
       if (!hex || !/^0x/i.test(hex)) { fail("Couldn't resolve that recipient address."); return; }
-      withPayoutChecked(hex, shortA(rcp));
+      withPayoutChecked(hex, fullA(rcp));
     });
   } else {
     getOrMintCleanAddr(function (r) {
       if (!r || !r.ok) { fail((r && r.error) || "Couldn't get a safe payout address."); return; }
-      withPayout(r.hex, "your safe address " + shortA(r.mx));
+      withPayout(r.hex, "your safe address " + fullA(r.mx));
     });
   }
 }
@@ -845,7 +859,7 @@ function renderStakes(force) {
 function stakeRow(s, tip) {
   var risk = isPayoutAtRisk(s.payout);
   var unit = (s.tokenid === "0x00") ? "MINIMA" : "token";
-  var amt = fmtAmt(s.amount), addr = shortA(s.payout);
+  var amt = fmtAmt(s.amount), addr = fullA(s.payout);
   var when, whenCls = "stake-sub";
   if (s.ready) { when = "ready to collect"; whenCls += " ready"; }
   else {

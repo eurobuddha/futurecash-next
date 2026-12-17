@@ -37,7 +37,7 @@
     <details class="keys-details">
       <summary>Key audit detail <button class="btn ghost sm" onclick="event.preventDefault();runAudit(true)">Re-audit</button></summary>
       <div id="keyTable" class="keytable"></div>
-      <p class="fineprint">Only your PUBLIC keys are sent to the audit service (safe to share). Each leaf key is meant to be used once; signing with it again (key reuse) makes it unsafe to rely on. "At risk" = a payout address whose key was reused, or whose on-chain signatures exceed this node's counter.</p>
+      <p class="fineprint">Only your PUBLIC keys are sent to the audit service (safe to share). Each leaf key is meant to be used once; signing with it again (key reuse) even once is enough to forge it. "At risk" = a payout address whose key was reused, or whose on-chain signatures exceed this node's counter.</p>
       <p class="fineprint">The audit runs when it's due rather than constantly, and retries by itself if the service is busy. If it can't get through, your previous result stands — it isn't thrown away.</p>
     </details>
 
@@ -72,7 +72,7 @@
     <!-- Flow B: hand-off -->
     <div id="flowB" class="panel hidden">
       <h3>Full seed migration</h3>
-      <p class="dim">If many of your addresses are reused, your seed itself is compromised — rescuing only the FutureCash coins isn't enough. Migrate everything to a clean node with <b>AnyPhraseRecovery</b>:</p>
+      <p class="dim">One re-use is enough to forge, and rescuing only the FutureCash coins isn't enough: move every other fund on a reused address to a brand-new seed now, and if several of your addresses are reused, treat the seed itself as compromised. Migrate everything to a clean node with <b>AnyPhraseRecovery</b>:</p>
       <ol class="steps">
         <li>Back up this (fresh) node.</li>
         <li>Restore your old compromised seed onto it.</li>
@@ -162,10 +162,11 @@
 
     <div class="panel">
       <h3>Why there's a Guardian</h3>
-      <p class="dim">Minima signs with <b>one-time keys</b> — like a stamp that fades each time you press it. Using the same key twice weakens it. Future Cash checks all your keys before touching your money:</p>
+      <p class="dim">Minima signs with <b>one-time keys</b> — like a stamp that fades each time you press it. Using the same key twice is enough to let someone forge it: the earlier signatures are public in block-explorer archives, and on 16 Dec 2026 a matured FutureCash stake was stolen one block after payout from an address re-used just once. Future Cash checks all your keys before touching your money:</p>
       <ol class="steps">
-        <li><b>Green</b> ("No key-reuse risk") — relax. Matured stakes are collected automatically.</li>
-        <li><b>Orange</b> ("Key-reuse risk") — your money is still yours. The Guardian collects any at-risk stake and immediately moves it to a safe wallet. It just needs you to pick where, once — the app walks you through it.</li>
+        <li><b>Green</b> ("No key-reuse risk") — every address signed at most once. Matured stakes are collected automatically.</li>
+        <li><b>Orange</b> ("Address signed more than once — not proven safe") — no re-use was found, but the archive cannot see every past signature. If this seed was ever restored with too low a keyuses, run on two devices, or rolled back, treat it as re-used and move the funds to a brand-new seed.</li>
+        <li><b>Red</b> ("Key re-use detected") — move your funds now. The Guardian collects any at-risk stake and immediately moves it to a safe wallet (pick where, once — the app walks you through it); move every other fund on those addresses to a brand-new seed.</li>
       </ol>
       <p class="fineprint">Your money can never be stolen at collection time: the blockchain only lets collected coins go to the payout address you chose when locking. Only your PUBLIC keys are ever sent to the audit service — nothing secret.</p>
       <p class="fineprint">If the audit service can't be reached, collecting <b>carries on</b>. Future Cash keeps your last good result and re-checks your key counters locally on your own node — no internet needed — so a network problem can't strand your money. It only pauses if a key has actually signed again since the last audit, or after 24 hours without one.</p>
@@ -194,7 +195,7 @@
     </div>
   </section>
 
-  <div class="footer">eurobuddha · Minima · Future Cash v3.1.21</div>
+  <div class="footer">eurobuddha · Minima · Future Cash v3.2.2</div>
 </div>
 
 <div id="toast" class="toast"></div>
