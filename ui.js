@@ -196,9 +196,9 @@ function reuseMapFrom(keys, dests) {
   return m;
 }
 function fetchKeyAuditChunked(pubs, cb) {
-  var out = [], tip = 0, i = 0;
+  var out = [], tip = 0, wf = -1, i = 0;
   function nextChunk() {
-    if (i >= pubs.length) { cb({ keys: out, archive_tip: tip }, null); return; }
+    if (i >= pubs.length) { cb({ keys: out, archive_tip: tip, witness_from: wf }, null); return; }
     var slice = pubs.slice(i, i + AUDIT_CHUNK); i += AUDIT_CHUNK;
     netGetRetry(AUDIT_API + "?keys=" + encodeURIComponent(slice.join(",")), 2, auditDeadline(), function (body) {
       // Any failed chunk aborts the whole audit. A PARTIAL key set is not a cheaper audit — it is a
@@ -206,6 +206,7 @@ function fetchKeyAuditChunked(pubs, cb) {
       if (!body || !body.keys) { cb(null, "audit service unreachable"); return; }
       for (var j = 0; j < body.keys.length; j++) out.push(body.keys[j]);
       if (body.archive_tip) tip = body.archive_tip;
+      if (body.witness_from !== undefined) wf = body.witness_from;
       nextChunk();
     });
   }
@@ -276,13 +277,13 @@ function runAudit(force) {
 
         // One round trip: the server already answered the reuse question inline.
         if (data.reuse_included) {
-          classifyAndStore(localKeys, keyRows, reuseMapFrom(keyRows, data.destinations), data.archive_tip, true, dests);
+          classifyAndStore(localKeys, keyRows, reuseMapFrom(keyRows, data.destinations), data.archive_tip, true, dests, data.witness_from);
           return;
         }
         // Older server (or the chunked fallback): ask /reuse separately.
         fetchReuse(addrs.concat(dests), auditDeadline(), function (reuseByAddr) {
           var full = !!reuseByAddr;   // reuse DB answered too => a complete, trustworthy audit
-          classifyAndStore(localKeys, keyRows, reuseByAddr || {}, data.archive_tip, full, dests);
+          classifyAndStore(localKeys, keyRows, reuseByAddr || {}, data.archive_tip, full, dests, data.witness_from);
         });
       });
     });
@@ -356,7 +357,9 @@ function parseNet(res) {
   return b || null;
 }
 
-function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, dests) {
+function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, dests, witnessFrom) {
+  // First block the witness-confirmed reuse list covers (backend `witness_from`; absent or -1 = unknown).
+  var wf = Number(witnessFrom), wfKnown = wf > 0;
   var byPk = {};
   keyRows.forEach(function (u) { if (u && u.publickey) byPk[String(u.publickey).toUpperCase()] = u; });
   var atRiskAddrs = [], rows = [], anyRisk = false, maxReuse = 0;
@@ -375,7 +378,14 @@ function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, des
       if (u.miniaddress) atRiskAddrs.push(u.miniaddress);
     }
     if (reuseCount > maxReuse) maxReuse = reuseCount;
-    rows.push({ i: i + 1, addr: u.miniaddress || u.address || "(n/a)", local: local, sigs: sigs, risk: risk, reused: reused, reuseCount: reuseCount });
+    // 2+ signatures is normal use: each takes a fresh one-time leaf. A block-as-keyuses key's leaf follows the
+    // block height, so signatures in different blocks can never share one. A classic key whose FIRST signature
+    // is inside the witness archive's coverage has had every signature checked for a repeated leaf. Only a
+    // classic key with signatures before that coverage (or coverage unknown) has history nobody can check.
+    var blk = Number(k.size) === 128;
+    var fb = u.firstblock !== undefined ? Number(u.firstblock) : -1;
+    var older = !risk && !blk && sigs >= 2 && !(wfKnown && fb >= wf);
+    rows.push({ i: i + 1, addr: u.miniaddress || u.address || "(n/a)", local: local, sigs: sigs, risk: risk, reused: reused, reuseCount: reuseCount, older: older });
   });
   // Is a destination we SEND rescued money to itself a known-reused address? The reuse DB is
   // refreshed every 30 min by the harvester, so an address that was clean when the user chose it can
@@ -387,7 +397,7 @@ function classifyAndStore(localKeys, keyRows, reuseByAddr, archiveTip, full, des
       if (ri && ri.reused) { badDest = { addr: dests[d], count: Number(ri.reuse_count) || 0 }; break; }
     }
   }
-  LAST_AUDIT = { atRisk: atRiskAddrs, rows: rows, anyRisk: anyRisk, maxReuse: maxReuse, archiveTip: archiveTip, full: full, badDest: badDest };
+  LAST_AUDIT = { atRisk: atRiskAddrs, rows: rows, anyRisk: anyRisk, maxReuse: maxReuse, archiveTip: archiveTip, full: full, badDest: badDest, witnessKnown: wfKnown };
 
   AUDIT_IN_FLIGHT = false;
   AUDIT_NEXT_MS = Date.now() + AUDIT_REFRESH_MS;
@@ -423,7 +433,9 @@ function renderAudit() {
   // Derived from the rows (not stored) so a verdict saved by an older version renders the same way.
   var rows = LAST_AUDIT.rows || [];
   var anyReused = rows.some(function (r) { return r.reused; });
-  var multi = rows.filter(function (r) { return !r.reused && r.sigs >= 2; }).length;
+  // A row saved before 3.2.3 has no `older` flag: treat its 2+ signatures as unchecked history (the note, never amber).
+  var olderOf = function (r) { return r.older !== undefined ? !!r.older : (!r.reused && !r.risk && r.sigs >= 2); };
+  var older = rows.filter(olderOf).length;
   if (el) {
     if (LAST_AUDIT.badDest) {
       // Loudest state in the app: the place we sweep RESCUED money to is itself a reused address.
@@ -443,13 +455,12 @@ function renderAudit() {
       // stakes stays paused — but the at-risk sweep still runs on whatever risk we did see.
       el.className = "audit-status show warn";
       el.textContent = "Audit incomplete (reuse database unreachable). Safe auto-collect is paused until a full audit succeeds; at-risk rescue is unaffected.";
-    } else if (multi) {
-      // 2+ signatures are never green: the witness archive cannot see every past signature.
-      el.className = "audit-status show warn";
-      el.textContent = "⚠ Address signed more than once — not proven safe. " + multi + " of your addresses have signed in 2 or more blocks. That is safe only if every signature used a fresh one-time leaf. The witness archive found no leaf signed twice, but it cannot see every past signature (nothing before Aug 2024). If this seed was ever restored with too low a keyuses, run on two devices, or rolled back, treat it as re-used and move the funds to a brand-new seed.";
     } else {
       el.className = "audit-status show ok";
-      el.textContent = "✓ No key-reuse risk. Your matured stakes can be collected safely.";
+      el.textContent = "✓ No key-reuse risk. Your matured stakes can be collected safely."
+        + (older ? " Note: " + older + " of your addresses " + (older === 1 ? "has" : "have") + " signed more than once " + (LAST_AUDIT.witnessKnown ? "since before the witness archive begins (Aug 2024). " : "and the audit service did not report where its witness coverage begins. ")
+          + "Signing many times is normal (every signature takes a fresh one-time leaf) and nothing shows a leaf used twice, but signatures older than the archive cannot be checked. "
+          + "Only if this seed was ever run on two devices at once, restored with too low a keyuses, or rolled back, consider moving its funds to a new seed." : "");
     }
   }
   // key table
@@ -457,8 +468,8 @@ function renderAudit() {
   if (box && LAST_AUDIT.rows) {
     var h = '<table class="keys"><tr><th>#</th><th>Address</th><th>Node uses</th><th>On-chain</th><th>Status</th></tr>';
     LAST_AUDIT.rows.forEach(function (r) {
-      // re-use (red) > at risk (red) > signed 2+ times (amber, never green) > ok
-      var cls = r.reused || r.risk ? "risk" : (r.sigs >= 2 ? "warn" : "");
+      // re-use (red) > at risk (red) > everything else neutral (2+ signatures is normal use)
+      var cls = r.reused || r.risk ? "risk" : "";
       var chip = r.reused ? ("RE-USED ×" + r.reuseCount) : r.risk ? "AT RISK"
         : r.sigs >= 2 ? ("USED ×" + r.sigs) : r.sigs === 1 ? "USED 1" : "UNUSED";
       h += '<tr class="' + cls + '"><td>' + r.i + '</td><td class="mono">' + esc(fullA(r.addr)) + '</td><td>' + r.local + '</td><td>' + r.sigs + '</td><td>' + chip + '</td></tr>';

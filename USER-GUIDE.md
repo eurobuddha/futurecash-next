@@ -24,7 +24,7 @@ Most wallets quietly reuse keys and nobody notices. Future Cash doesn't leave th
 - Money unlocking onto a **fresh, never-reused address** is simply collected. Nothing to worry about.
 - Money unlocking onto a **reused address** is treated as urgent: the Guardian collects it and **immediately moves it to a safe wallet**, before anyone could take advantage.
 
-You don't need to understand the cryptography. Just know: **green means relax, orange means "not proven safe", red means move your funds now, and the guide below tells you the few things only you can do** (like choosing where rescued money should go).
+You don't need to understand the cryptography. Just know: **green means relax, red means move your funds now, and the guide below tells you the few things only you can do** (like choosing where rescued money should go).
 
 > **Your money can never be stolen at collection time.** The lock is enforced by the blockchain itself: collected coins can *only* go to the address you chose when you locked them. The Guardian's job is what happens *after* they land.
 
@@ -34,7 +34,7 @@ You don't need to understand the cryptography. Just know: **green means relax, o
 
 1. **The audit runs by itself.** You'll see "Auditing your 64 keys…" and then one of:
    - ✓ **"No key-reuse risk"** (green) — perfect, nothing to do.
-   - ⚠ **"Address signed more than once — not proven safe"** (orange) — no re-use was found, but the archive cannot see every past signature (nothing before Aug 2024). If this seed was ever restored with too low a keyuses, run on two devices, or rolled back, treat it as re-used and move the funds to a brand-new seed.
+     Signing many times is normal: every signature takes a fresh one-time leaf. If some of your addresses have signed since before the witness archive begins (Aug 2024), the green banner adds a note: that older history can't be checked. Act on it only if this seed was ever run on two devices at once, restored with too low a keyuses, or rolled back.
    - ⛔ **"Key re-use detected — move these funds now"** (red) — one re-use is enough to forge: the earlier signatures are public in block-explorer archives, and on 16 Dec 2026 a matured FutureCash stake was stolen one block after payout from an address re-used just once. The Guardian rescues your stakes; move everything else on those addresses to a brand-new seed. Jump to [If you see a key-reuse warning](#if-you-see-a-key-reuse-warning).
    - **"Couldn't reach the audit service"** — the checking service didn't answer. Future Cash retries by itself, and **your previous result stays in force**, so collecting normally carries on. It only pauses if there was no earlier audit to fall back on, if one of your keys has signed again since that audit, or after 24 hours without a successful one.
 2. **If you see a big orange banner saying "READ mode — Future Cash cannot work like this":** open **MiniHub**, find **Future Cash**, and switch it to **WRITE**. Future Cash runs as a background daemon that auto-collects your stakes the moment they mature — in READ mode every action gets stuck as a "pending request", and approving those by hand will not work, because the daemon must act unattended. WRITE is required; it's a Minima safety rule that only you can grant. Prefer a fully manual app with no background daemon? [Download classic Future Cash 2.7.1](https://eurobuddha.com/store/dapps/futurecash-2.7.1.mds.zip) (no key-reuse protection).
@@ -128,11 +128,11 @@ Install Future Cash on your node and switch it to WRITE. Your Guardian will spot
 Only your **public** keys and addresses — never anything secret. Safe to share by design.
 
 **What do the statuses in the key table mean?**
-**RE-USED ×N** (red): the witness archive saw one of that key's one-time leaves sign more than one transaction; N is the worst leaf's count. Any N is enough to forge, so everything landing there is at-risk. **AT RISK** (red): the chain shows more signatures than your node's counter. **USED ×N** (orange): signed in N blocks with no re-use found — not proven safe. **USED 1** / **UNUSED**: normal.
+**RE-USED ×N** (red): the witness archive saw one of that key's one-time leaves sign more than one transaction; N is the worst leaf's count. Any N is enough to forge, so everything landing there is at-risk. **AT RISK** (red): the chain shows more signatures than your node's counter. **USED ×N**: signed in N blocks with no re-use found — normal use. **USED 1** / **UNUSED**: normal.
 
 **Does "Reset history" delete my stakes?**
 No. It only clears the Activity log and status display. Your coins and locks live on the blockchain, untouched.
 
 ---
 
-*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.2.2*
+*Future Cash by eurobuddha · runs entirely on your own Minima node · v3.2.3*

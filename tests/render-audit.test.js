@@ -27,14 +27,26 @@ for (const n of [1, 3]) {
   assert.match(r.table, /<tr class="risk">/); assert.match(r.table, new RegExp('RE-USED ×' + n));
   assert.ok(r.table.includes(REUSED), 'full address in table (R5)');
 }
-// R2: 2 signatures, not reused -> amber, USED ×2, never ok
-let r = render([{ i: 1, addr: TWICE, local: 5, sigs: 2, risk: false, reused: false, reuseCount: 0 },
-                { i: 2, addr: 'MxONE', local: 5, sigs: 1, risk: false, reused: false, reuseCount: 0 }]);
-assert.match(r.status.className, /\bwarn\b/); assert.doesNotMatch(r.status.className, /\bok\b/);
-assert.match(r.status.textContent, /Address signed more than once — not proven safe/);
-assert.match(r.status.textContent, /nothing before Aug 2024/);
-assert.match(r.table, /<tr class="warn">.*USED ×2/); assert.match(r.table, /USED 1/);
+// R2 (3.2.3): 2+ signatures is normal use, never amber.
+// Older, uncheckable history (row.older): green + a calm note, neutral row.
+let r = render([{ i: 1, addr: TWICE, local: 5, sigs: 2, risk: false, reused: false, reuseCount: 0, older: true },
+                { i: 2, addr: 'MxONE', local: 5, sigs: 1, risk: false, reused: false, reuseCount: 0, older: false }],
+               { witnessKnown: true });
+assert.match(r.status.className, /\bok\b/); assert.doesNotMatch(r.status.className, /\bwarn\b/);
+assert.match(r.status.textContent, /No key-reuse risk/);
+assert.match(r.status.textContent, /1 of your addresses has signed more than once since before the witness archive begins \(Aug 2024\)/);
+assert.doesNotMatch(r.status.textContent, /not proven safe/);
+assert.match(r.table, /<tr class="">.*USED ×2/); assert.doesNotMatch(r.table, /class="warn"/); assert.match(r.table, /USED 1/);
 assert.ok(r.table.includes(TWICE));
+// coverage not reported by the server: the note says so
+r = render([{ i: 1, addr: TWICE, local: 5, sigs: 3, risk: false, reused: false, reuseCount: 0, older: true }], { witnessKnown: false });
+assert.match(r.status.className, /\bok\b/); assert.match(r.status.textContent, /did not report where its witness coverage begins/);
+// fully checked (or block-mode) key used many times: plain green, no note
+r = render([{ i: 1, addr: TWICE, local: 50, sigs: 40, risk: false, reused: false, reuseCount: 0, older: false }], { witnessKnown: true });
+assert.match(r.status.className, /\bok\b/); assert.doesNotMatch(r.status.textContent, /Note:/);
+// a verdict saved by 3.2.2 (no `older` flag): still green, with the note, never amber
+r = render([{ i: 1, addr: TWICE, local: 5, sigs: 2, risk: false, reused: false, reuseCount: 0 }]);
+assert.match(r.status.className, /\bok\b/); assert.match(r.status.textContent, /Note: 1 of your addresses/);
 // counter risk only: red AT RISK, not the re-use headline
 r = render([{ i: 1, addr: TWICE, local: 1, sigs: 2, risk: true, reused: false, reuseCount: 0 }]);
 assert.match(r.status.className, /\berr\b/); assert.match(r.table, /<tr class="risk">.*AT RISK/);
