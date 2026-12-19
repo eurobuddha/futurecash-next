@@ -164,7 +164,7 @@
       <h3>Why there's a Guardian</h3>
       <p class="dim">Minima signs with <b>one-time keys</b> — like a stamp that fades each time you press it. Using the same key twice is enough to let someone forge it: the earlier signatures are public in block-explorer archives, and on 16 Dec 2026 a matured FutureCash stake was stolen one block after payout from an address re-used just once. Future Cash checks all your keys before touching your money:</p>
       <ol class="steps">
-        <li><b>Green</b> ("No key-reuse risk") — no re-use found. Matured stakes are collected automatically. Addresses that signed many times are normal (every signature takes a fresh one-time leaf); if some have history from before the witness archive begins (Aug 2024), a note says so — that older history just can't be checked. Act on it only if this seed was ever run on two devices at once, restored with too low a keyuses, or rolled back.</li>
+        <li><b>Green</b> ("No key-reuse risk") — no re-use found. Matured stakes are collected automatically. Addresses that signed many times are normal (every signature takes a fresh one-time leaf); if some have history from before the witness archive begins (block 1,169,000, Nov 2024), a note says so — that older history just can't be checked. Act on it only if this seed was ever run on two devices at once, restored with too low a keyuses, or rolled back.</li>
         <li><b>Red</b> ("Key re-use detected") — move your funds now. The Guardian collects any at-risk stake and immediately moves it to a safe wallet (pick where, once — the app walks you through it); move every other fund on those addresses to a brand-new seed.</li>
       </ol>
       <p class="fineprint">Your money can never be stolen at collection time: the blockchain only lets collected coins go to the payout address you chose when locking. Only your PUBLIC keys are ever sent to the audit service — nothing secret.</p>
@@ -194,7 +194,7 @@
     </div>
   </section>
 
-  <div class="footer">eurobuddha · Minima · Future Cash v3.2.3</div>
+  <div class="footer">eurobuddha · Minima · Future Cash v3.2.4</div>
 </div>
 
 <div id="toast" class="toast"></div>

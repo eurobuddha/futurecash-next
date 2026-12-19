@@ -34,7 +34,7 @@ let r = render([{ i: 1, addr: TWICE, local: 5, sigs: 2, risk: false, reused: fal
                { witnessKnown: true });
 assert.match(r.status.className, /\bok\b/); assert.doesNotMatch(r.status.className, /\bwarn\b/);
 assert.match(r.status.textContent, /No key-reuse risk/);
-assert.match(r.status.textContent, /1 of your addresses has signed more than once since before the witness archive begins \(Aug 2024\)/);
+assert.match(r.status.textContent, /1 of your addresses has signed more than once since before the witness archive begins \(block 1,169,000, Nov 2024\)/);
 assert.doesNotMatch(r.status.textContent, /not proven safe/);
 assert.match(r.table, /<tr class="">.*USED ×2/); assert.doesNotMatch(r.table, /class="warn"/); assert.match(r.table, /USED 1/);
 assert.ok(r.table.includes(TWICE));

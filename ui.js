@@ -458,7 +458,7 @@ function renderAudit() {
     } else {
       el.className = "audit-status show ok";
       el.textContent = "✓ No key-reuse risk. Your matured stakes can be collected safely."
-        + (older ? " Note: " + older + " of your addresses " + (older === 1 ? "has" : "have") + " signed more than once " + (LAST_AUDIT.witnessKnown ? "since before the witness archive begins (Aug 2024). " : "and the audit service did not report where its witness coverage begins. ")
+        + (older ? " Note: " + older + " of your addresses " + (older === 1 ? "has" : "have") + " signed more than once " + (LAST_AUDIT.witnessKnown ? "since before the witness archive begins (block 1,169,000, Nov 2024). " : "and the audit service did not report where its witness coverage begins. ")
           + "Signing many times is normal (every signature takes a fresh one-time leaf) and nothing shows a leaf used twice, but signatures older than the archive cannot be checked. "
           + "Only if this seed was ever run on two devices at once, restored with too low a keyuses, or rolled back, consider moving its funds to a new seed." : "");
     }
